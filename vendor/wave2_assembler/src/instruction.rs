@@ -27,100 +27,285 @@ impl Instruction {
 pub enum InstructionKind {
     Nop,
     Halt,
-    Sleep { ticks: u8, },
-    Sleep8L { src: RegSelector, },
-    Sleep8H { src: RegSelector, },
-    Sleep16 { src: RegSelector, },
-    Move { src: SetRegSelector, dst: SetRegSelector, },
-    Swizzle { reg: SwizzleRegSelector, },
-    Load { mem: MemoryOperand, dst: SetRegSelector, },
-    Store { src: SetRegSelector, mem: MemoryOperand, },
+    Sleep {
+        ticks: u8,
+    },
+    Sleep8L {
+        src: RegSelector,
+    },
+    Sleep8H {
+        src: RegSelector,
+    },
+    Sleep16 {
+        src: RegSelector,
+    },
+    Move {
+        src: SetRegSelector,
+        dst: SetRegSelector,
+    },
+    Swizzle {
+        reg: SwizzleRegSelector,
+    },
+    Load {
+        mem: MemoryOperand,
+        dst: SetRegSelector,
+    },
+    Store {
+        src: SetRegSelector,
+        mem: MemoryOperand,
+    },
     /// dst.x = src.*
-    WMove { src: SwizzleRegSelector, dst: RegSelector, },
+    WMove {
+        src: SwizzleRegSelector,
+        dst: RegSelector,
+    },
     /// dst.x <> src.*
-    WSwap { src: SwizzleRegSelector, dst: RegSelector, },
+    WSwap {
+        src: SwizzleRegSelector,
+        dst: RegSelector,
+    },
     /// dst.x = dst.x + src.*
-    WAdd { src: SwizzleRegSelector, dst: RegSelector, },
+    WAdd {
+        src: SwizzleRegSelector,
+        dst: RegSelector,
+    },
     /// dst.x = dst.x - src.*
-    WSub { src: SwizzleRegSelector, dst: RegSelector, },
+    WSub {
+        src: SwizzleRegSelector,
+        dst: RegSelector,
+    },
 
     /// dst = src + dst
-    Add { size: OpSize, src: RegSelector, dst: RegSelector, },
+    Add {
+        size: OpSize,
+        src: RegSelector,
+        dst: RegSelector,
+    },
     /// dst = src - dst
-    Sub { size: OpSize, src: RegSelector, dst: RegSelector, },
+    Sub {
+        size: OpSize,
+        src: RegSelector,
+        dst: RegSelector,
+    },
     /// dst = dst - src
-    RSub { size: OpSize, src: RegSelector, dst: RegSelector, },
+    RSub {
+        size: OpSize,
+        src: RegSelector,
+        dst: RegSelector,
+    },
     /// dst = src == dst
-    Eq { size: OpSize, src: RegSelector, dst: RegSelector, },
+    Eq {
+        size: OpSize,
+        src: RegSelector,
+        dst: RegSelector,
+    },
     /// dst = Carry(src + dst)
-    Carry { size: OpSize, src: RegSelector, dst: RegSelector, },
+    Carry {
+        size: OpSize,
+        src: RegSelector,
+        dst: RegSelector,
+    },
     /// dst = Carry(src - dst)
-    LessU { size: OpSize, src: RegSelector, dst: RegSelector, },
+    LessU {
+        size: OpSize,
+        src: RegSelector,
+        dst: RegSelector,
+    },
     /// dst = Carry(dst - src)
-    GreaterU { size: OpSize, src: RegSelector, dst: RegSelector, },
+    GreaterU {
+        size: OpSize,
+        src: RegSelector,
+        dst: RegSelector,
+    },
     /// dst = src != dst
-    NotEq { size: OpSize, src: RegSelector, dst: RegSelector, },
+    NotEq {
+        size: OpSize,
+        src: RegSelector,
+        dst: RegSelector,
+    },
     /// dst = src + dst
-    AddSaturate { size: OpSize, src: RegSelector, dst: RegSelector, },
+    AddSaturate {
+        size: OpSize,
+        src: RegSelector,
+        dst: RegSelector,
+    },
     /// dst = src - dst
-    SubSaturate { size: OpSize, src: RegSelector, dst: RegSelector, },
+    SubSaturate {
+        size: OpSize,
+        src: RegSelector,
+        dst: RegSelector,
+    },
     /// dst = dst - src
-    SubRevSaturate { size: OpSize, src: RegSelector, dst: RegSelector, },
+    SubRevSaturate {
+        size: OpSize,
+        src: RegSelector,
+        dst: RegSelector,
+    },
     // dst = Carry(src - dest)
-    GreaterEqU { size: OpSize, src: RegSelector, dst: RegSelector, },
+    GreaterEqU {
+        size: OpSize,
+        src: RegSelector,
+        dst: RegSelector,
+    },
     // dst = Over(src + dest)
-    AddOver { size: OpSize, src: RegSelector, dst: RegSelector, },
+    AddOver {
+        size: OpSize,
+        src: RegSelector,
+        dst: RegSelector,
+    },
     // dst = Over(src - dest)
-    SubOver { size: OpSize, src: RegSelector, dst: RegSelector, },
+    SubOver {
+        size: OpSize,
+        src: RegSelector,
+        dst: RegSelector,
+    },
     // dst = Over(dest - src)
-    RSubOver { size: OpSize, src: RegSelector, dst: RegSelector, },
+    RSubOver {
+        size: OpSize,
+        src: RegSelector,
+        dst: RegSelector,
+    },
     // dst = Carry(dest - src)
-    LessEqU { size: OpSize, src: RegSelector, dst: RegSelector, },
+    LessEqU {
+        size: OpSize,
+        src: RegSelector,
+        dst: RegSelector,
+    },
 
     // =================
     // SHIFTS
     // =================
-    ShiftLeft { size: OpSize, dst: RegSelector, amount: ShiftAmount, },
-    ShiftRightLogical { size: OpSize, dst: RegSelector, amount: ShiftAmount, },
-    ShiftRightArithmetic { size: OpSize, dst: RegSelector, amount: ShiftAmount, },
-    RotateLeft { size: OpSize, dst: RegSelector, amount: ShiftAmount, },
-    RotateRight { size: OpSize, dst: RegSelector, amount: ShiftAmount, },
+    ShiftLeft {
+        size: OpSize,
+        dst: RegSelector,
+        amount: ShiftAmount,
+    },
+    ShiftRightLogical {
+        size: OpSize,
+        dst: RegSelector,
+        amount: ShiftAmount,
+    },
+    ShiftRightArithmetic {
+        size: OpSize,
+        dst: RegSelector,
+        amount: ShiftAmount,
+    },
+    RotateLeft {
+        size: OpSize,
+        dst: RegSelector,
+        amount: ShiftAmount,
+    },
+    RotateRight {
+        size: OpSize,
+        dst: RegSelector,
+        amount: ShiftAmount,
+    },
 
     // =================
     // SPEC OPS
     // =================
-    HorizontalAdd { src: RegSelector, dst: RegSelector, },
-    MultiplySaturate { src: RegSelector, dst: RegSelector, },
-    MultiplyLow { src: RegSelector, dst: RegSelector, },
-    MultiplyHigh { src: RegSelector, dst: RegSelector, },
-    Divide { src: RegSelector, dst: RegSelector, },
-    ReciprocalDivide { src: RegSelector, dst: RegSelector, },
+    HorizontalAdd {
+        src: RegSelector,
+        dst: RegSelector,
+    },
+    MultiplySaturate {
+        src: RegSelector,
+        dst: RegSelector,
+    },
+    MultiplyLow {
+        src: RegSelector,
+        dst: RegSelector,
+    },
+    MultiplyHigh {
+        src: RegSelector,
+        dst: RegSelector,
+    },
+    Divide {
+        src: RegSelector,
+        dst: RegSelector,
+    },
+    ReciprocalDivide {
+        src: RegSelector,
+        dst: RegSelector,
+    },
 
     // =================
     // BITOPS
     // =================
-    All { dst: RegSelector, },
-    Zero { dst: RegSelector, },
-    One { dst: RegSelector, },
-    Swap { src: RegSelector, dst: RegSelector, },
-    NotSrc { src: RegSelector, dst: RegSelector, },
-    NotDst { dst: RegSelector, },
-    SrcAndNotDst { src: RegSelector, dst: RegSelector, },
-    NotSrcAndDst { src: RegSelector, dst: RegSelector, },
-    SrcOrNotDst { src: RegSelector, dst: RegSelector, },
-    NotSrcOrDst { src: RegSelector, dst: RegSelector, },
-    And { src: RegSelector, dst: RegSelector, },
-    Or { src: RegSelector, dst: RegSelector, },
-    Xor { src: RegSelector, dst: RegSelector, },
-    Nand { src: RegSelector, dst: RegSelector, },
-    Nor { src: RegSelector, dst: RegSelector, },
-    XNor { src: RegSelector, dst: RegSelector, },
+    All {
+        dst: RegSelector,
+    },
+    Zero {
+        dst: RegSelector,
+    },
+    One {
+        dst: RegSelector,
+    },
+    Swap {
+        src: RegSelector,
+        dst: RegSelector,
+    },
+    NotSrc {
+        src: RegSelector,
+        dst: RegSelector,
+    },
+    NotDst {
+        dst: RegSelector,
+    },
+    SrcAndNotDst {
+        src: RegSelector,
+        dst: RegSelector,
+    },
+    NotSrcAndDst {
+        src: RegSelector,
+        dst: RegSelector,
+    },
+    SrcOrNotDst {
+        src: RegSelector,
+        dst: RegSelector,
+    },
+    NotSrcOrDst {
+        src: RegSelector,
+        dst: RegSelector,
+    },
+    And {
+        src: RegSelector,
+        dst: RegSelector,
+    },
+    Or {
+        src: RegSelector,
+        dst: RegSelector,
+    },
+    Xor {
+        src: RegSelector,
+        dst: RegSelector,
+    },
+    Nand {
+        src: RegSelector,
+        dst: RegSelector,
+    },
+    Nor {
+        src: RegSelector,
+        dst: RegSelector,
+    },
+    XNor {
+        src: RegSelector,
+        dst: RegSelector,
+    },
 
-    LabelDefinition { label: u64 },
-    LabelJump { label: u64 },
-    LabelLiteral { label: u64 },
+    LabelDefinition {
+        label: u64,
+    },
+    LabelJump {
+        label: u64,
+    },
+    LabelLiteral {
+        label: u64,
+    },
 
-    Raw { val: u16, }
+    Raw {
+        val: u16,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

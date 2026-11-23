@@ -1,4 +1,4 @@
-#![allow(clippy::uninlined_format_args,clippy::match_like_matches_macro)]
+#![allow(clippy::uninlined_format_args, clippy::match_like_matches_macro)]
 use std::str::Chars;
 
 /// this is its own thing because it turns out to be easier to just collect the
