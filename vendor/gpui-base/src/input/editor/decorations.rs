@@ -93,6 +93,8 @@ pub struct GutterDecoration {
     color: Option<Hsla>,
     folded_color: Option<Hsla>,
     shape: GutterDecorationShape,
+    label: Option<String>,
+    label_color: Option<Hsla>,
 }
 
 impl GutterDecoration {
@@ -103,6 +105,8 @@ impl GutterDecoration {
             color: None,
             folded_color: None,
             shape: GutterDecorationShape::Bar,
+            label: None,
+            label_color: None,
         }
     }
 
@@ -127,6 +131,16 @@ impl GutterDecoration {
         self.shape
     }
 
+    /// Optional text to draw at the right side of the decorated line.
+    pub fn label(&self) -> Option<&str> {
+        self.label.as_deref()
+    }
+
+    /// The label's color, or `None` to use the decoration color.
+    pub fn label_color(&self) -> Option<Hsla> {
+        self.label_color
+    }
+
     /// Set the color instead of the editor foreground fallback.
     pub fn with_color(mut self, color: Hsla) -> Self {
         self.color = Some(color);
@@ -142,6 +156,13 @@ impl GutterDecoration {
     /// Draw a dot rather than a full-height bar.
     pub fn with_shape(mut self, shape: GutterDecorationShape) -> Self {
         self.shape = shape;
+        self
+    }
+
+    /// Draw a text label at the right side of the decorated line.
+    pub fn with_label(mut self, label: impl Into<String>, color: Hsla) -> Self {
+        self.label = Some(label.into());
+        self.label_color = Some(color);
         self
     }
 }

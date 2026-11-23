@@ -1,11 +1,11 @@
 use gpui_kit::{IntoElement, div, prelude::*, px};
 use meivm2::{VMAccessPriv, opcode::Opcode};
 
-use crate::app::{CODE_START, WaveApp};
+use crate::app::{CODE_START, WaveApp, theme::Palette};
 
 use super::components::{label, mono_label, panel};
 
-pub(super) fn render(app: &WaveApp) -> impl IntoElement {
+pub(super) fn render(app: &WaveApp, palette: &Palette) -> impl IntoElement {
     let (pc, current_word, instruction) = if let Some(user) = app.vm.find_user(crate::app::USER_ID)
     {
         let proc = &user.proc;
@@ -23,15 +23,16 @@ pub(super) fn render(app: &WaveApp) -> impl IntoElement {
         .gap_4()
         .w(px(370.))
         .child(
-            panel("CPU")
-                .child(label(&format!("PC  0x{pc:04X}"), false))
+            panel("CPU", palette)
+                .child(label(&format!("PC  0x{pc:04X}"), false, palette))
                 .child(label(
                     &format!("NEXT  0x{current_word:04X}  {instruction}"),
                     false,
+                    palette,
                 )),
         )
         .child(
-            panel("REGISTERS").child(
+            panel("REGISTERS", palette).child(
                 div()
                     .flex()
                     .flex_col()
@@ -40,7 +41,7 @@ pub(super) fn render(app: &WaveApp) -> impl IntoElement {
             ),
         )
         .child(
-            panel("PROGRAM").child(
+            panel("PROGRAM", palette).child(
                 div().flex().flex_col().gap_1().children(
                     app.program
                         .iter()

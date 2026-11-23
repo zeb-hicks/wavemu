@@ -51,6 +51,19 @@ fn diagnostic_highlight_style(
     }
 }
 
+#[derive(Default)]
+struct GutterDecorationLayout {
+    marks: Vec<PaintQuad>,
+    labels: Vec<GutterDecorationLabel>,
+}
+
+struct GutterDecorationLabel {
+    text: String,
+    color: Hsla,
+    y: Pixels,
+    right_edge: Pixels,
+}
+
 const BOTTOM_MARGIN_ROWS: usize = 3;
 pub(super) const RIGHT_MARGIN: Pixels = px(10.);
 pub(super) const LINE_NUMBER_RIGHT_MARGIN: Pixels = px(6.);
@@ -1723,10 +1736,10 @@ impl<M: InputModeKind> TextElement<M> {
         last_layout: &LastLayout,
         ghost_rows: Option<(usize, Pixels)>,
         cx: &App,
-    ) -> Vec<PaintQuad> {
+    ) -> GutterDecorationLayout {
         let state = self.state.read(cx);
         let Some(width) = state.extras.gutter_decorations_width() else {
-            return Vec::new();
+            return GutterDecorationLayout::default();
         };
         let line_height = last_layout.line_height;
         let span = visible_buffer_span(&state.text, &state.display_map, &last_layout.visible_range);
@@ -1762,59 +1775,74 @@ impl<M: InputModeKind> TextElement<M> {
         };
 
         let foreground = state.editor_style.foreground;
-        state
+        let mut layout = GutterDecorationLayout::default();
+        for decoration in state
             .extras
             // One past the end, so a boundary below the last visible line is found.
             .gutter_decorations(span.start..span.end + 1)
-            .into_iter()
-            .flat_map(|decoration| {
-                let color = decoration.color().unwrap_or(foreground);
-                let mut marks = SmallVec::<[PaintQuad; 2]>::new();
-                match decoration_rows(&state.text, &state.display_map, decoration.range()) {
-                    DecorationRows::Lines {
-                        rows,
-                        folded_start: false,
-                    } => marks.push(match decoration.shape() {
-                        GutterDecorationShape::Bar => bar(rows.clone(), color),
-                        GutterDecorationShape::Circle => circle(rows.start, color),
-                    }),
-                    // The fold's row takes the folded color, the visible rest the
-                    // decoration's own.
-                    DecorationRows::Lines {
-                        rows,
-                        folded_start: true,
-                    } => {
-                        let folded = decoration.folded_color().unwrap_or(color);
-                        match decoration.shape() {
-                            GutterDecorationShape::Bar => {
-                                marks.push(bar(rows.start..rows.start + 1, folded));
-                                if rows.len() > 1 {
-                                    marks.push(bar(rows.start + 1..rows.end, color));
-                                }
-                            }
-                            GutterDecorationShape::Circle => marks.push(circle(rows.start, folded)),
-                        }
-                    }
-                    DecorationRows::Boundary(row) => match decoration.shape() {
-                        GutterDecorationShape::Bar => marks.push(
-                            fill(
-                                Bounds::new(
-                                    point(origin_x, top(row) - GUTTER_BOUNDARY_MARK_HEIGHT.half()),
-                                    size(width, GUTTER_BOUNDARY_MARK_HEIGHT),
-                                ),
-                                color,
-                            )
-                            .corner_radii(width.half()),
-                        ),
-                        GutterDecorationShape::Circle => marks.push(circle(row, color)),
-                    },
+        {
+            let color = decoration.color().unwrap_or(foreground);
+            let rows = decoration_rows(&state.text, &state.display_map, decoration.range());
+            if let Some(text) = decoration.label() {
+                let row = match &rows {
+                    DecorationRows::Lines { rows, .. } => rows.start,
+                    DecorationRows::Boundary(row) => *row,
+                };
+                let y = top(row);
+                if y >= viewport.top() && y <= viewport.bottom() {
+                    layout.labels.push(GutterDecorationLabel {
+                        text: text.to_owned(),
+                        color: decoration.label_color().unwrap_or(color),
+                        y,
+                        right_edge: origin_x + width - px(2.),
+                    });
                 }
-                marks
-            })
-            .filter(|mark| {
+            }
+            let mut marks = SmallVec::<[PaintQuad; 2]>::new();
+            match rows {
+                DecorationRows::Lines {
+                    rows,
+                    folded_start: false,
+                } => marks.push(match decoration.shape() {
+                    GutterDecorationShape::Bar => bar(rows.clone(), color),
+                    GutterDecorationShape::Circle => circle(rows.start, color),
+                }),
+                // The fold's row takes the folded color, the visible rest the
+                // decoration's own.
+                DecorationRows::Lines {
+                    rows,
+                    folded_start: true,
+                } => {
+                    let folded = decoration.folded_color().unwrap_or(color);
+                    match decoration.shape() {
+                        GutterDecorationShape::Bar => {
+                            marks.push(bar(rows.start..rows.start + 1, folded));
+                            if rows.len() > 1 {
+                                marks.push(bar(rows.start + 1..rows.end, color));
+                            }
+                        }
+                        GutterDecorationShape::Circle => marks.push(circle(rows.start, folded)),
+                    }
+                }
+                DecorationRows::Boundary(row) => match decoration.shape() {
+                    GutterDecorationShape::Bar => marks.push(
+                        fill(
+                            Bounds::new(
+                                point(origin_x, top(row) - GUTTER_BOUNDARY_MARK_HEIGHT.half()),
+                                size(width, GUTTER_BOUNDARY_MARK_HEIGHT),
+                            ),
+                            color,
+                        )
+                        .corner_radii(width.half()),
+                    ),
+                    GutterDecorationShape::Circle => marks.push(circle(row, color)),
+                },
+            }
+            layout.marks.extend(marks.into_iter().filter(|mark| {
                 mark.bounds.bottom() >= viewport.top() && mark.bounds.top() <= viewport.bottom()
-            })
-            .collect()
+            }));
+        }
+        layout
     }
 
     fn layout_fold_icons(
@@ -3071,6 +3099,7 @@ pub(super) struct PrepaintState {
     range_decoration_fills: Vec<(Path<Pixels>, Hsla)>,
     range_decoration_frames: Vec<(Path<Pixels>, Hsla)>,
     gutter_decorations: Vec<PaintQuad>,
+    gutter_labels: Vec<(ShapedLine, Point<Pixels>)>,
     /// How far the gutter decoration strip pushes the line numbers right.
     line_number_offset: Pixels,
     hover_definition_hitbox: Option<Hitbox>,
@@ -3321,7 +3350,7 @@ impl<M: InputModeKind> Element for TextElement<M> {
         // to, inside the frame that clips it, and springs back over the next
         // frames. Scrolling and everything measured from it stay exact.
         let mut stretch = self.state.update(cx, |state, cx| {
-            state.display_map.set_font(font, text_size, cx);
+            state.display_map.set_font(font.clone(), text_size, cx);
             let tab_size = state.mode.tab_size().tab_size;
             state.display_map.set_tab_size(tab_size, cx);
             state.display_map.ensure_text_prepared(&state.text, cx);
@@ -3830,7 +3859,7 @@ impl<M: InputModeKind> Element for TextElement<M> {
                 .unwrap_or_default();
             (rows.end.saturating_sub(1), ghost_lines_height)
         });
-        let gutter_decorations = self.layout_gutter_decorations(
+        let gutter_decoration_layout = self.layout_gutter_decorations(
             original_x,
             &bounds,
             &input_bounds,
@@ -3838,6 +3867,28 @@ impl<M: InputModeKind> Element for TextElement<M> {
             ghost_rows,
             cx,
         );
+        let label_size = text_size.min(px(10.));
+        let gutter_labels = gutter_decoration_layout
+            .labels
+            .into_iter()
+            .map(|label| {
+                let text: SharedString = label.text.into();
+                let runs = [TextRun {
+                    len: text.len(),
+                    font: font.clone(),
+                    color: label.color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                }];
+                let shaped = window
+                    .text_system()
+                    .shape_line(text, label_size, &runs, None);
+                let origin = point(label.right_edge - shaped.width, label.y);
+                (shaped, origin)
+            })
+            .collect();
+        let gutter_decorations = gutter_decoration_layout.marks;
         let line_number_offset = self
             .state
             .read(cx)
@@ -3939,6 +3990,7 @@ impl<M: InputModeKind> Element for TextElement<M> {
             range_decoration_fills,
             range_decoration_frames,
             gutter_decorations,
+            gutter_labels,
             line_number_offset,
             indent_guides_path,
             fold_icon_layout,
@@ -4265,6 +4317,9 @@ impl<M: InputModeKind> Element for TextElement<M> {
 
         for mark in std::mem::take(&mut prepaint.gutter_decorations) {
             window.paint_quad(mark);
+        }
+        for (label, origin) in &prepaint.gutter_labels {
+            _ = label.paint(*origin, line_height, TextAlign::Left, None, window, cx);
         }
 
         // Paint fold icons (only visible on hover or for current line)
@@ -5929,7 +5984,9 @@ mod tests {
             let four = text.find("four").unwrap();
             collection.set(
                 vec![
-                    GutterDecoration::new(two..four).with_color(gpui::red()),
+                    GutterDecoration::new(two..four)
+                        .with_color(gpui::red())
+                        .with_label("64", gpui::white()),
                     GutterDecoration::new(four..four),
                     GutterDecoration::new(text.len()..text.len()),
                 ],
@@ -5970,20 +6027,26 @@ mod tests {
                     None,
                     cx,
                 );
+                assert_eq!(marks.labels[0].text, "64");
                 assert_eq!(
-                    marks[0].bounds,
+                    marks.labels[0].y,
+                    bounds.origin.y + line_height,
+                    "the label aligns with the first marked line"
+                );
+                assert_eq!(
+                    marks.marks[0].bounds,
                     Bounds::new(
                         point(bounds.origin.x, bounds.origin.y + line_height),
                         size(px(3.), line_height * 2.)
                     )
                 );
-                assert_eq!(marks[0].background, gpui::red().into());
+                assert_eq!(marks.marks[0].background, gpui::red().into());
                 assert_eq!(
-                    marks[1].bounds.center().y,
+                    marks.marks[1].bounds.center().y,
                     bounds.origin.y + line_height * 3.
                 );
                 assert_eq!(
-                    marks[2].bounds.center().y,
+                    marks.marks[2].bounds.center().y,
                     bounds.origin.y + line_height * 4.
                 );
             }
@@ -6099,15 +6162,19 @@ mod tests {
                 None,
                 cx,
             );
-            let colors: Vec<_> = marks.iter().map(|mark| mark.background).collect();
+            let colors: Vec<_> = marks
+                .marks
+                .iter()
+                .map(|mark| mark.background)
+                .collect();
             assert_eq!(
                 colors[..3],
                 [gpui::blue().into(), gpui::blue().into(), gpui::red().into()],
                 "the fold's row takes the folded color and the rest of the range its own"
             );
-            assert_eq!(marks[0].bounds.size.height, line_height);
-            assert_eq!(marks[2].bounds.top(), bounds.origin.y + line_height);
-            assert_eq!(marks[2].bounds.size.height, line_height);
+            assert_eq!(marks.marks[0].bounds.size.height, line_height);
+            assert_eq!(marks.marks[2].bounds.top(), bounds.origin.y + line_height);
+            assert_eq!(marks.marks[2].bounds.size.height, line_height);
         });
     }
 
@@ -6161,8 +6228,8 @@ mod tests {
                 None,
                 cx,
             );
-            assert!(!marks.is_empty() && marks.len() <= found.len());
-            assert!(marks.iter().all(|mark| {
+            assert!(!marks.marks.is_empty() && marks.marks.len() <= found.len());
+            assert!(marks.marks.iter().all(|mark| {
                 mark.bounds.bottom() >= state.input_bounds.top()
                     && mark.bounds.top() <= state.input_bounds.bottom()
             }));

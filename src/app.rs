@@ -9,10 +9,11 @@ use gpui_kit::base::input::{
     InputEvent, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle,
 };
 use gpui_kit::component::input::{EditorState, InputState};
-use gpui_kit::{App, Context, Entity, Hsla, Subscription, Window, prelude::*, px, rgb};
+use gpui_kit::{App, Context, Entity, Subscription, Window, prelude::*, px};
 use meivm2::{SimulationVM, VMAccessPriv};
 use waveasm::{AssembledProgram, assemble};
 
+mod theme;
 mod ui;
 
 const SAMPLE: &str = "; C6 starts with the vector [11, 5, 0, 0]\n\
@@ -27,6 +28,10 @@ const MIN_TICK_RATE: u32 = 1;
 const MAX_TICK_RATE: u32 = 10_000;
 const RUN_UPDATE_INTERVAL: Duration = Duration::from_millis(16);
 const MAX_TICKS_PER_UPDATE: usize = 256;
+
+pub(crate) fn install_theme(cx: &mut App) {
+    theme::install(cx);
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VmRunState {
@@ -71,7 +76,7 @@ impl WaveApp {
         });
         let (breakpoint_decorations, execution_line_decorations, execution_gutter_decorations) =
             editor.update(cx, |state, cx| {
-                state.set_gutter_decorations_width(px(14.), cx);
+                state.set_gutter_decorations_width(px(40.), cx);
                 let execution_gutter = state.create_gutter_decorations_collection(Vec::new(), cx);
                 let breakpoints = state.create_gutter_decorations_collection(Vec::new(), cx);
                 let execution_line = state.create_range_decorations_collection(Vec::new(), cx);
@@ -80,6 +85,7 @@ impl WaveApp {
         let click_decorations = breakpoint_decorations.clone();
         let breakpoint_subscription =
             cx.subscribe(&editor, move |_, _, event: &GutterClickEvent, cx| {
+                let breakpoint_color = gpui_kit::component::Theme::global(cx).danger;
                 let ranges = click_decorations.get_ranges(cx);
                 let already_set = ranges.iter().any(|range| range.start == event.range.start);
                 let decorations = ranges
@@ -87,12 +93,12 @@ impl WaveApp {
                     .filter(|range| range.start != event.range.start)
                     .map(|range| {
                         GutterDecoration::new(range)
-                            .with_color(rgb(0xef4444).into())
+                            .with_color(breakpoint_color)
                             .with_shape(GutterDecorationShape::Circle)
                     })
                     .chain((!already_set).then(|| {
                         GutterDecoration::new(event.range.clone())
-                            .with_color(rgb(0xef4444).into())
+                            .with_color(breakpoint_color)
                             .with_shape(GutterDecorationShape::Circle)
                     }))
                     .collect();
@@ -353,6 +359,12 @@ impl WaveApp {
         self.vm.find_user(USER_ID).map(|user| user.proc.ins_ptr.x)
     }
 
+    fn execution_delay(&self) -> u32 {
+        self.vm
+            .find_user(USER_ID)
+            .map_or(0, |user| user.proc.sleep_for)
+    }
+
     fn breakpoint_addresses(&self, cx: &App) -> BTreeSet<u16> {
         let (Some(program), Some(source)) = (&self.program, self.loaded_source.as_deref()) else {
             return BTreeSet::new();
@@ -363,6 +375,17 @@ impl WaveApp {
     }
 
     fn update_execution_line(&mut self, cx: &mut Context<Self>) {
+        let theme = gpui_kit::component::Theme::global(cx);
+        let execution_delay = self.execution_delay();
+        let gutter_color = if execution_delay > 0 {
+            theme.warning
+        } else if self.run_state == VmRunState::Running {
+            theme.success
+        } else {
+            theme.primary
+        };
+        let warning_foreground = theme.warning_foreground;
+        let highlight_color = theme.primary.alpha(0.14);
         let source = self.editor.read(cx).text().to_string();
         let range = self
             .program
@@ -383,14 +406,17 @@ impl WaveApp {
                 vec![
                     RangeDecoration::new(range.clone())
                         .with_style(RangeDecorationStyle::LineFill)
-                        .with_color(Hsla::from(rgb(0x2563eb)).alpha(0.14)),
+                        .with_color(highlight_color),
                 ],
                 cx,
             );
-            self.execution_gutter_decorations.set(
-                vec![GutterDecoration::new(range).with_color(rgb(0x60a5fa).into())],
-                cx,
-            );
+            let mut gutter_decoration = GutterDecoration::new(range).with_color(gutter_color);
+            if execution_delay > 0 {
+                gutter_decoration =
+                    gutter_decoration.with_label(execution_delay.to_string(), warning_foreground);
+            }
+            self.execution_gutter_decorations
+                .set(vec![gutter_decoration], cx);
         } else {
             self.execution_line_decorations.clear(cx);
             self.execution_gutter_decorations.clear(cx);

@@ -1,26 +1,28 @@
-use gpui_kit::{Div, div, prelude::*, px, rgb};
+use gpui_kit::{Div, div, prelude::*, px};
 
-use crate::app::VmRunState;
+use crate::app::{VmRunState, theme::Palette};
 
-pub(super) fn panel(title: &'static str) -> Div {
+pub(super) fn panel(title: &'static str, palette: &Palette) -> Div {
     div()
         .flex()
         .flex_col()
         .gap_2()
         .p_3()
-        .bg(rgb(0x111827))
-        .rounded_md()
-        .child(label(title, true))
+        .bg(palette.surface)
+        .border_1()
+        .border_color(palette.border)
+        .rounded(palette.radius)
+        .child(label(title, true, palette))
 }
 
-pub(super) fn label(text: &str, emphasized: bool) -> Div {
+pub(super) fn label(text: &str, emphasized: bool, palette: &Palette) -> Div {
     let element = div().text_size(px(12.)).child(text.to_owned());
     if emphasized {
         element
-            .text_color(rgb(0x93c5fd))
+            .text_color(palette.accent_foreground)
             .font_weight(gpui_kit::FontWeight::BOLD)
     } else {
-        element.text_color(rgb(0x9ca3af))
+        element.text_color(palette.muted_foreground)
     }
 }
 
@@ -31,31 +33,51 @@ pub(super) fn mono_label(text: &str) -> Div {
         .child(text.to_owned())
 }
 
-pub(super) fn button(text: &'static str) -> Div {
+pub(super) fn button(text: &'static str, palette: &Palette) -> Div {
+    let hover = palette.button_hover;
     div()
         .px_3()
         .py_2()
-        .bg(rgb(0x1d4ed8))
-        .rounded_md()
+        .bg(palette.button)
+        .text_color(palette.button_foreground)
+        .border_1()
+        .border_color(palette.border)
+        .rounded(palette.radius)
         .cursor_pointer()
         .text_size(px(12.))
+        .hover(move |style| style.bg(hover))
         .child(text)
 }
 
-pub(super) fn run_state_indicator(state: VmRunState) -> Div {
-    let (background, foreground) = match state {
-        VmRunState::Halted => (0x374151, 0xd1d5db),
-        VmRunState::Running => (0x14532d, 0x86efac),
-        VmRunState::Breakpoint(_) => (0x7f1d1d, 0xfca5a5),
+pub(super) fn run_state_indicator(
+    state: VmRunState,
+    execution_delay: u32,
+    palette: &Palette,
+) -> Div {
+    let (background, foreground, label) = if execution_delay > 0 {
+        (
+            palette.warning,
+            palette.warning_foreground,
+            format!("SLEEPING {execution_delay} TICKS"),
+        )
+    } else {
+        let (background, foreground) = match state {
+            VmRunState::Halted => (palette.surface, palette.muted_foreground),
+            VmRunState::Running => (palette.success, palette.success_foreground),
+            VmRunState::Breakpoint(_) => (palette.danger, palette.danger_foreground),
+        };
+        (background, foreground, state.label())
     };
 
     div()
         .px_2()
         .py_2()
-        .bg(rgb(background))
-        .text_color(rgb(foreground))
-        .rounded_md()
+        .bg(background)
+        .text_color(foreground)
+        .border_1()
+        .border_color(palette.border)
+        .rounded(palette.radius)
         .text_size(px(11.))
         .font_weight(gpui_kit::FontWeight::BOLD)
-        .child(state.label())
+        .child(label)
 }
