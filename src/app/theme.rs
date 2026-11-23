@@ -1,5 +1,28 @@
-use gpui_kit::component::{Theme, ThemeMode};
+use gpui_kit::component::{Theme, ThemeMode, ThemeRegistry};
 use gpui_kit::{App, Hsla, Pixels, px, rgb};
+
+const SYNTAX_THEME_NAME: &str = "Wave2 Studio Syntax";
+const SYNTAX_THEME_CONFIG: &str = r##"
+{
+  "themes": [
+    {
+      "name": "Wave2 Studio Syntax",
+      "mode": "dark",
+      "highlight": {
+        "syntax": {
+          "comment": { "color": "#a1a1aa" },
+          "keyword": { "color": "#fdba74" },
+          "label": { "color": "#f87171" },
+          "number": { "color": "#86efac" },
+          "operator": { "color": "#f472b6" },
+          "property": { "color": "#60a5fa" },
+          "type": { "color": "#67e8f9" }
+        }
+      }
+    }
+  ]
+}
+"##;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Palette {
@@ -49,6 +72,16 @@ impl Palette {
 
 pub(crate) fn install(cx: &mut App) {
     Theme::change(ThemeMode::Dark, None, cx);
+    ThemeRegistry::global_mut(cx)
+        .load_themes_from_str(SYNTAX_THEME_CONFIG)
+        .expect("failed to register Wave2 syntax colors");
+    let syntax_theme = ThemeRegistry::global(cx)
+        .themes()
+        .get(SYNTAX_THEME_NAME)
+        .cloned()
+        .expect("Wave2 syntax theme was not registered");
+    Theme::global_mut(cx).dark_theme = syntax_theme;
+    Theme::change(ThemeMode::Dark, None, cx);
     Theme::update(cx, |theme| {
         theme.background = rgb(0x0b0b0d).into();
         theme.foreground = rgb(0xe4e4e7).into();
@@ -88,4 +121,35 @@ pub(crate) fn install(cx: &mut App) {
         theme.radius_lg = px(6.);
         theme.window_radius = px(4.);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::base::input::HighlightStyleResolver;
+
+    use super::{SYNTAX_THEME_CONFIG, SYNTAX_THEME_NAME};
+    use gpui_kit::component::{Theme, ThemeRegistry};
+
+    #[test]
+    fn wave2_styles_resolve_through_the_component_highlight_theme() {
+        let mut registry = ThemeRegistry::default();
+        registry
+            .load_themes_from_str(SYNTAX_THEME_CONFIG)
+            .expect("Wave2 syntax theme config should parse");
+        let config = registry
+            .themes()
+            .get(SYNTAX_THEME_NAME)
+            .expect("Wave2 syntax theme should be registered");
+        let mut theme = Theme::default();
+        theme.apply_config(config);
+
+        for token in [
+            "comment", "keyword", "label", "number", "operator", "property", "type",
+        ] {
+            assert!(
+                theme.highlight_theme.style(token).is_some(),
+                "missing syntax style for {token}"
+            );
+        }
+    }
 }

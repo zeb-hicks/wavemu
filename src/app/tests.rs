@@ -107,3 +107,37 @@ fn execution_address_resolves_to_the_instruction_source_line() {
     );
     assert_eq!(source_line_range(source, 2), Some(13..17));
 }
+
+#[test]
+fn execution_tracking_keeps_the_instruction_during_delay_ticks() {
+    let source = ".code\nmov r1, [c7]\nhalt\n";
+    let program = assemble(source).unwrap();
+    let mut vm = SimulationVM::new();
+    vm.user_reset(USER_ID);
+    for (offset, word) in program.code.iter().copied().enumerate() {
+        vm.make_user(USER_ID)
+            .write_priv(0, CODE_START + offset as u16, word);
+    }
+    vm.user_restart(USER_ID);
+    vm.user_run(USER_ID);
+
+    vm.tick(1);
+    let executing_instruction = current_instruction_address(&vm);
+
+    let user = vm.find_user(USER_ID).unwrap();
+    assert_eq!(user.proc.ins_ptr.x, CODE_START + 1);
+    assert_eq!(user.proc.sleep_for, 0);
+    assert_eq!(executing_instruction, Some(CODE_START));
+
+    vm.tick(1);
+    let executing_instruction = current_instruction_address(&vm);
+
+    let user = vm.find_user(USER_ID).unwrap();
+    assert_eq!(user.proc.ins_ptr.x, CODE_START + 1);
+    assert!(user.proc.sleep_for > 0);
+    assert_eq!(executing_instruction, Some(CODE_START));
+    assert_eq!(
+        source_line_for_address(&program.source_map, executing_instruction.unwrap()),
+        Some(1)
+    );
+}

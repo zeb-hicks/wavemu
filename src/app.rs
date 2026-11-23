@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
+    rc::Rc,
     time::Duration,
 };
 
@@ -13,6 +14,7 @@ use gpui_kit::{App, Context, Entity, Subscription, Window, prelude::*, px};
 use meivm2::{SimulationVM, VMAccessPriv};
 use waveasm::{AssembledProgram, assemble};
 
+mod syntax;
 mod theme;
 mod ui;
 
@@ -60,6 +62,7 @@ pub(crate) struct WaveApp {
     tick_rate_input: Entity<InputState>,
     tick_rate: u32,
     vm: Box<SimulationVM>,
+    executing_instruction: Option<u16>,
     program: Option<AssembledProgram>,
     loaded_source: Option<String>,
     run_state: VmRunState,
@@ -70,9 +73,17 @@ pub(crate) struct WaveApp {
 impl WaveApp {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let editor = cx.new(|cx| {
-            EditorState::new(window, cx)
-                .language("plaintext")
-                .default_value(SAMPLE)
+            let mut state = EditorState::new(window, cx)
+                .language("wave2")
+                .default_value(SAMPLE);
+            state.set_highlighter_factory(
+                Rc::new(|language| {
+                    (language == "wave2")
+                        .then(|| Box::new(syntax::Wave2Highlighter::default()) as _)
+                }),
+                cx,
+            );
+            state
         });
         let (breakpoint_decorations, execution_line_decorations, execution_gutter_decorations) =
             editor.update(cx, |state, cx| {
@@ -129,6 +140,7 @@ impl WaveApp {
             tick_rate_input,
             tick_rate: DEFAULT_TICK_RATE,
             vm: SimulationVM::new(),
+            executing_instruction: None,
             program: None,
             loaded_source: None,
             run_state: VmRunState::Halted,
@@ -161,6 +173,7 @@ impl WaveApp {
 
     fn load_program(&mut self, program: &AssembledProgram, source: &str) {
         self.cancel_run();
+        self.executing_instruction = None;
         self.vm.user_reset(USER_ID);
         for (address, word) in program.memory.iter().copied().enumerate() {
             self.vm
@@ -181,7 +194,7 @@ impl WaveApp {
         self.cancel_run();
         self.vm.user_halt(USER_ID);
         self.vm.user_run(USER_ID);
-        self.vm.tick(1);
+        self.tick_vm_once();
         self.vm.user_halt(USER_ID);
         self.run_state = VmRunState::Halted;
         self.status = "Executed one Wave2 tick.".to_owned();
@@ -293,7 +306,7 @@ impl WaveApp {
                             return false;
                         }
 
-                        this.vm.tick(1);
+                        this.tick_vm_once();
                         if ignored_pc.is_some_and(|ignored| this.current_pc() != Some(ignored)) {
                             ignored_pc = None;
                         }
@@ -359,6 +372,11 @@ impl WaveApp {
         self.vm.find_user(USER_ID).map(|user| user.proc.ins_ptr.x)
     }
 
+    fn tick_vm_once(&mut self) {
+        self.vm.tick(1);
+        self.executing_instruction = current_instruction_address(&self.vm);
+    }
+
     fn execution_delay(&self) -> u32 {
         self.vm
             .find_user(USER_ID)
@@ -385,14 +403,20 @@ impl WaveApp {
             theme.primary
         };
         let warning_foreground = theme.warning_foreground;
+        let danger_color = theme.danger;
         let highlight_color = theme.primary.alpha(0.14);
         let source = self.editor.read(cx).text().to_string();
+        let execution_address = if execution_delay > 0 {
+            self.executing_instruction
+        } else {
+            self.current_pc()
+        };
         let range = self
             .program
             .as_ref()
             .filter(|_| self.loaded_source.as_deref() == Some(source.as_str()))
             .and_then(|program| {
-                self.current_pc()
+                execution_address
                     .filter(|pc| {
                         pc.checked_sub(CODE_START)
                             .is_some_and(|offset| usize::from(offset) < program.code.len())
@@ -410,11 +434,25 @@ impl WaveApp {
                 ],
                 cx,
             );
-            let mut gutter_decoration = GutterDecoration::new(range).with_color(gutter_color);
+            let mut gutter_decoration =
+                GutterDecoration::new(range.clone()).with_color(gutter_color);
+
+            let breakpoint_ranges = self.breakpoint_decorations.get_ranges(cx);
+            let has_breakpoint = breakpoint_ranges
+                .iter()
+                .any(|bp_range| bp_range.start == range.start);
+
+            if has_breakpoint {
+                gutter_decoration = gutter_decoration.with_shape(GutterDecorationShape::Circle);
+            }
+
             if execution_delay > 0 {
                 gutter_decoration =
                     gutter_decoration.with_label(execution_delay.to_string(), warning_foreground);
+            } else if has_breakpoint && execution_delay == 0 {
+                gutter_decoration = gutter_decoration.with_label("●".to_string(), danger_color);
             }
+
             self.execution_gutter_decorations
                 .set(vec![gutter_decoration], cx);
         } else {
@@ -422,6 +460,10 @@ impl WaveApp {
             self.execution_gutter_decorations.clear(cx);
         }
     }
+}
+
+fn current_instruction_address(vm: &SimulationVM) -> Option<u16> {
+    vm.find_user(USER_ID).map(|user| user.proc.current_ins_addr)
 }
 
 fn parse_tick_rate(value: &str) -> Option<u32> {
