@@ -6,10 +6,13 @@ mod parser;
 mod reader;
 mod source;
 
+use std::collections::BTreeMap;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssembledProgram {
     pub memory: Vec<u16>,
     pub code: Vec<u16>,
+    pub source_map: BTreeMap<usize, u16>,
 }
 
 pub fn assemble(source: &str) -> Result<AssembledProgram, String> {
@@ -44,11 +47,21 @@ pub fn assemble(source: &str) -> Result<AssembledProgram, String> {
         return Err(context.formatted_diagnostics().join("\n"));
     }
 
-    let code =
-        codegen::gen(&instructions).map_err(|diagnostic| context.format_diagnostic(&diagnostic))?;
+    let (code, source_spans) = codegen::gen_with_source_map(&instructions)
+        .map_err(|diagnostic| context.format_diagnostic(&diagnostic))?;
+    let mut source_map = BTreeMap::new();
+    for (offset, address) in source_spans {
+        let line = source.as_bytes()[..offset as usize]
+            .iter()
+            .filter(|&&byte| byte == b'\n')
+            .count();
+        source_map.entry(line).or_insert(address);
+    }
+
     Ok(AssembledProgram {
         memory: parse_memory_section(source),
         code,
+        source_map,
     })
 }
 
@@ -92,4 +105,19 @@ fn parse_memory_section(source: &str) -> Vec<u16> {
             .map(|pair| u16::from_be_bytes([pair[0], pair[1]])),
     );
     words
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_code_lines_to_instruction_addresses() {
+        let program = assemble(".code\n:start\nnop\njmp :start\nhalt\n").unwrap();
+
+        assert_eq!(program.source_map.get(&1), Some(&0x0040));
+        assert_eq!(program.source_map.get(&2), Some(&0x0040));
+        assert_eq!(program.source_map.get(&3), Some(&0x0041));
+        assert_eq!(program.source_map.get(&4), Some(&0x0042));
+    }
 }

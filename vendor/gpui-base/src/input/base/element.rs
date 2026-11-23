@@ -1,4 +1,7 @@
-use crate::input::{DisplayMap, FoldRange, InputExtras as _, InputModeKind, OverviewRulerLane};
+use crate::input::{
+    DisplayMap, FoldRange, GutterClickEvent, GutterDecorationShape, InputExtras as _,
+    InputModeKind, OverviewRulerLane,
+};
 use gpui::Corners;
 use gpui::Half;
 use gpui::{
@@ -767,6 +770,8 @@ struct FoldedLines {
 struct FoldIconLayout {
     /// Hitbox for the line number area (used for hover detection)
     line_number_hitbox: Hitbox,
+    /// Click targets for lines in the gutter decoration strip.
+    breakpoint_clicks: Vec<AnyElement>,
     /// List of (display_row, is_folded, icon_element) pairs for each fold candidate
     icons: Vec<(usize, bool, gpui::AnyElement)>,
 }
@@ -1708,6 +1713,20 @@ impl<M: InputModeKind> TextElement<M> {
                 color,
             )
         };
+        let circle = |row: usize, color: Hsla| {
+            let diameter = px(8.).min(width);
+            fill(
+                Bounds::new(
+                    point(
+                        origin_x + (width - diameter).half(),
+                        top(row) + (line_height - diameter).half(),
+                    ),
+                    size(diameter, diameter),
+                ),
+                color,
+            )
+            .corner_radii(diameter.half())
+        };
 
         let foreground = state.editor_style.foreground;
         state
@@ -1722,7 +1741,10 @@ impl<M: InputModeKind> TextElement<M> {
                     DecorationRows::Lines {
                         rows,
                         folded_start: false,
-                    } => marks.push(bar(rows, color)),
+                    } => marks.push(match decoration.shape() {
+                        GutterDecorationShape::Bar => bar(rows.clone(), color),
+                        GutterDecorationShape::Circle => circle(rows.start, color),
+                    }),
                     // The fold's row takes the folded color, the visible rest the
                     // decoration's own.
                     DecorationRows::Lines {
@@ -1730,21 +1752,29 @@ impl<M: InputModeKind> TextElement<M> {
                         folded_start: true,
                     } => {
                         let folded = decoration.folded_color().unwrap_or(color);
-                        marks.push(bar(rows.start..rows.start + 1, folded));
-                        if rows.len() > 1 {
-                            marks.push(bar(rows.start + 1..rows.end, color));
+                        match decoration.shape() {
+                            GutterDecorationShape::Bar => {
+                                marks.push(bar(rows.start..rows.start + 1, folded));
+                                if rows.len() > 1 {
+                                    marks.push(bar(rows.start + 1..rows.end, color));
+                                }
+                            }
+                            GutterDecorationShape::Circle => marks.push(circle(rows.start, folded)),
                         }
                     }
-                    DecorationRows::Boundary(row) => marks.push(
-                        fill(
-                            Bounds::new(
-                                point(origin_x, top(row) - GUTTER_BOUNDARY_MARK_HEIGHT.half()),
-                                size(width, GUTTER_BOUNDARY_MARK_HEIGHT),
-                            ),
-                            color,
-                        )
-                        .corner_radii(width.half()),
-                    ),
+                    DecorationRows::Boundary(row) => match decoration.shape() {
+                        GutterDecorationShape::Bar => marks.push(
+                            fill(
+                                Bounds::new(
+                                    point(origin_x, top(row) - GUTTER_BOUNDARY_MARK_HEIGHT.half()),
+                                    size(width, GUTTER_BOUNDARY_MARK_HEIGHT),
+                                ),
+                                color,
+                            )
+                            .corner_radii(width.half()),
+                        ),
+                        GutterDecorationShape::Circle => marks.push(circle(row, color)),
+                    },
                 }
                 marks
             })
@@ -1759,6 +1789,7 @@ impl<M: InputModeKind> TextElement<M> {
         origin_x: Pixels,
         bounds: &Bounds<Pixels>,
         last_layout: &LastLayout,
+        ghost_row: Option<(usize, Pixels)>,
         window: &mut Window,
         cx: &mut App,
     ) -> FoldIconLayout {
@@ -1778,8 +1809,63 @@ impl<M: InputModeKind> TextElement<M> {
             HitboxBehavior::Normal,
         );
 
+        let click_layout = {
+            let state = self.state.read(cx);
+            state.extras.gutter_decorations_width().map(|width| {
+                let mut offset_y = last_layout.visible_top;
+                let mut lines = Vec::new();
+                for (line, &buffer_line) in last_layout
+                    .lines
+                    .iter()
+                    .zip(last_layout.visible_buffer_lines.iter())
+                {
+                    let line_start = state.text.line_start_offset(buffer_line);
+                    let line_range = line_start..state.text.line_end_offset(buffer_line);
+                    let line_height = line.size(last_layout.line_height).height;
+                    lines.push((buffer_line, line_range, offset_y, line_height));
+                    offset_y += line_height;
+                    if let Some((ghost_buffer_line, height)) = ghost_row
+                        && ghost_buffer_line == buffer_line
+                    {
+                        offset_y += height;
+                    }
+                }
+                (width, lines)
+            })
+        };
+
+        let mut breakpoint_clicks = Vec::new();
+        if let Some((width, lines)) = click_layout {
+            for (buffer_line, line_range, offset_y, line_height) in lines {
+                let click_state = self.state.clone();
+                let mut click = gpui::div()
+                    .id(("gutter-breakpoint", buffer_line))
+                    .w(width)
+                    .h(line_height)
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        click_state.update(cx, |_, cx| {
+                            cx.emit(GutterClickEvent {
+                                range: line_range.clone(),
+                            });
+                        });
+                    })
+                    .into_any_element();
+                click.prepaint_as_root(
+                    point(origin_x, bounds.origin.y + offset_y),
+                    size(width, line_height).into(),
+                    window,
+                    cx,
+                );
+                breakpoint_clicks.push(click);
+            }
+        }
+
         let mut icon_layout = FoldIconLayout {
             line_number_hitbox,
+            breakpoint_clicks,
             icons: vec![],
         };
 
@@ -2037,6 +2123,9 @@ impl<M: InputModeKind> TextElement<M> {
             }
 
             icon.paint(window, cx);
+        }
+        for click in &mut fold_icon_layout.breakpoint_clicks {
+            click.paint(window, cx);
         }
     }
 
@@ -3683,8 +3772,16 @@ impl<M: InputModeKind> Element for TextElement<M> {
                 cursor_scroll_offset,
                 state,
             )));
-        let fold_icon_layout =
-            self.layout_fold_icons(original_x, &bounds, &last_layout, window, cx);
+        let fold_icon_layout = self.layout_fold_icons(
+            original_x,
+            &bounds,
+            &last_layout,
+            current_row
+                .filter(|_| !ghost_lines.is_empty())
+                .map(|row| (row, ghost_lines_height)),
+            window,
+            cx,
+        );
         let folded_lines = self.layout_folded_lines(
             original_x,
             &bounds,

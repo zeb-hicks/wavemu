@@ -2,16 +2,20 @@ use std::collections::HashMap;
 
 use crate::{diag::Diagnostic, instruction::{Instruction, InstructionKind, OpSize, RegSelector, ShiftAmount}, lexer::Span};
 
-pub fn gen(insts: &[Instruction]) -> Result<Vec<u16>, Diagnostic> {
+pub fn gen_with_source_map(
+    insts: &[Instruction],
+) -> Result<(Vec<u16>, Vec<(u32, u16)>), Diagnostic> {
     // insts.iter().flat_map(|i| gen_inst(*i)).collect()
     let mut code = Vec::new();
     let mut gis: Vec<(u16, GI)> = Vec::new();
     let mut addr = 0x40;
+    let mut source_map = Vec::new();
 
     let mut labels: HashMap<u64, u16> = HashMap::new();
 
     for inst in insts.iter() {
         let span = inst.span();
+        source_map.push((span.low(), addr));
         let inst_code = gen_inst(inst.clone());
 
         // Collect all the labels
@@ -72,7 +76,7 @@ pub fn gen(insts: &[Instruction]) -> Result<Vec<u16>, Diagnostic> {
         }
     }
 
-    Ok(code)
+    Ok((code, source_map))
 }
 
 #[derive(Debug, Clone)]

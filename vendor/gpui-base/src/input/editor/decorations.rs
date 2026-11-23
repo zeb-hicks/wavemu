@@ -64,6 +64,16 @@ impl RangeDecoration {
     }
 }
 
+/// The geometry used for a gutter decoration.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GutterDecorationShape {
+    /// A vertical bar spanning the marked line.
+    #[default]
+    Bar,
+    /// A dot centered on the marked line.
+    Circle,
+}
+
 /// A mark that the editor draws in a strip of the gutter, before the line numbers.
 ///
 /// A non-empty range marks every line it touches. This matches Monaco's
@@ -80,6 +90,7 @@ pub struct GutterDecoration {
     range: Range<usize>,
     color: Option<Hsla>,
     folded_color: Option<Hsla>,
+    shape: GutterDecorationShape,
 }
 
 impl GutterDecoration {
@@ -89,6 +100,7 @@ impl GutterDecoration {
             range,
             color: None,
             folded_color: None,
+            shape: GutterDecorationShape::Bar,
         }
     }
 
@@ -108,6 +120,11 @@ impl GutterDecoration {
         self.folded_color
     }
 
+    /// The geometry used to draw this decoration.
+    pub fn shape(&self) -> GutterDecorationShape {
+        self.shape
+    }
+
     /// Set the color instead of the editor foreground fallback.
     pub fn with_color(mut self, color: Hsla) -> Self {
         self.color = Some(color);
@@ -119,6 +136,19 @@ impl GutterDecoration {
         self.folded_color = Some(color);
         self
     }
+
+    /// Draw a dot rather than a full-height bar.
+    pub fn with_shape(mut self, shape: GutterDecorationShape) -> Self {
+        self.shape = shape;
+        self
+    }
+}
+
+/// Emitted when a user clicks a line in the editor's gutter decoration strip.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GutterClickEvent {
+    /// The clicked line's half-open UTF-8 byte range.
+    pub range: Range<usize>,
 }
 
 /// The lane that an [`OverviewRulerDecoration`] uses on the vertical scrollbar track.
