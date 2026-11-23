@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-gpui-kit = "0.10.0"
+gpui-kit = "0.11.0"
 meivm2 = { git = "https://github.com/Meisaka/MeiVM2", rev = "2e8df0ac6123bacc69ef8966ee835ad1df97db67", default-features = false }
 waveasm = { git = "https://github.com/zeb-hicks/wave2_assembler", rev = "52fc5ce93ac038716e96a81cafb75d739da238f7" }
 

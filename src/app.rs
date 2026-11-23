@@ -26,7 +26,7 @@ add.w r0, r0, c6\n\
 halt\n";
 const USER_ID: u64 = 0;
 const CODE_START: u16 = 0x0040;
-const DEFAULT_TICK_RATE: u32 = 60;
+const DEFAULT_TICK_RATE: u32 = 1000;
 const TICK_RATE_STEP: u32 = 10;
 const MIN_TICK_RATE: u32 = 1;
 const MAX_TICK_RATE: u32 = 10_000;
