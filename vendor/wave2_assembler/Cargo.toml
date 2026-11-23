@@ -1,0 +1,13 @@
+[package]
+name = "waveasm"
+version = "0.2.4"
+edition = "2021"
+license = "MIT"
+description = "Wave2 assembler core adapted from zeb-hicks/wave2_assembler"
+repository = "https://github.com/zeb-hicks/wave2_assembler"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+log = "0.4.29"
