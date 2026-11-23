@@ -13,6 +13,8 @@ use super::{InputBaseState, RopeExt as _};
 pub enum RangeDecorationStyle {
     /// Fill the continuous visual range.
     Fill,
+    /// Fill every visual row touched by the range across the editor content.
+    LineFill,
     /// Draw a continuous one-pixel frame around the visual range.
     #[default]
     Frame,

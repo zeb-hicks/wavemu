@@ -1231,6 +1231,39 @@ impl<M: InputModeKind> TextElement<M> {
                         fills.push((path, color));
                     }
                 }
+                RangeDecorationStyle::LineFill => {
+                    let color = decoration
+                        .color()
+                        .unwrap_or(state.editor_style.foreground.opacity(0.12));
+                    let range = decoration.range();
+                    let left = bounds.origin.x + last_layout.line_number_width;
+                    let right = bounds.right();
+                    let mut y = last_layout.visible_top;
+
+                    for (&buffer_line, line) in last_layout
+                        .visible_buffer_lines
+                        .iter()
+                        .zip(last_layout.lines.iter())
+                    {
+                        let start = state.text.line_start_offset(buffer_line);
+                        let end = state.text.line_end_offset(buffer_line);
+                        let height = line.size(last_layout.line_height).height;
+                        if range.start < end && range.end > start {
+                            let top = bounds.origin.y + y;
+                            let bottom = top + height;
+                            let mut builder = gpui::PathBuilder::fill();
+                            builder.move_to(point(left, top));
+                            builder.line_to(point(right, top));
+                            builder.line_to(point(right, bottom));
+                            builder.line_to(point(left, bottom));
+                            builder.close();
+                            if let Ok(path) = builder.build() {
+                                fills.push((path, color));
+                            }
+                        }
+                        y += height;
+                    }
+                }
                 RangeDecorationStyle::Frame => {
                     let color = decoration.color().unwrap_or(state.editor_style.foreground);
                     let Some(corners) = Self::layout_range_corners(decoration.range(), last_layout)
@@ -5832,6 +5865,37 @@ mod tests {
             );
             assert!(fills.is_empty());
             assert_eq!(frames.len(), 5);
+        });
+    }
+
+    #[gpui::test]
+    fn line_fill_decorations_layout_marked_rows(cx: &mut TestAppContext) {
+        let text = "first\nsecond\n";
+        let (editor, window) = decoration_editor(cx, text, false);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, cx| {
+            editor.update(cx, |state, cx| {
+                state.create_range_decorations_collection(
+                    vec![
+                        RangeDecoration::new(6..text.len())
+                            .with_style(RangeDecorationStyle::LineFill),
+                    ],
+                    cx,
+                );
+            });
+            window.draw(cx).clear(cx);
+
+            let state = editor.read(cx);
+            let layout = state.last_layout.as_ref().unwrap();
+            let (fills, frames) = TextElement::new(editor.clone()).layout_range_decorations(
+                layout,
+                &state.input_bounds,
+                window,
+                state.input_bounds,
+                cx,
+            );
+            assert_eq!(fills.len(), 1);
+            assert!(frames.is_empty());
         });
     }
 
