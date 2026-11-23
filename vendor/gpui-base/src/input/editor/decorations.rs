@@ -13,6 +13,8 @@ use super::{InputBaseState, RopeExt as _};
 pub enum RangeDecorationStyle {
     /// Fill the continuous visual range.
     Fill,
+    /// Draw an underline beneath each visual row touched by the range.
+    Underline,
     /// Fill every visual row touched by the range across the editor content.
     LineFill,
     /// Draw a continuous one-pixel frame around the visual range.
@@ -53,7 +55,7 @@ impl RangeDecoration {
         self.color
     }
 
-    /// Choose a fill or frame without changing text layout.
+    /// Choose a fill, underline, or frame without changing text layout.
     pub fn with_style(mut self, style: RangeDecorationStyle) -> Self {
         self.style = style;
         self

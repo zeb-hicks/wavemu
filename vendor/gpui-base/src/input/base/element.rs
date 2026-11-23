@@ -1277,6 +1277,29 @@ impl<M: InputModeKind> TextElement<M> {
                         y += height;
                     }
                 }
+                RangeDecorationStyle::Underline => {
+                    let color = decoration.color().unwrap_or(state.editor_style.foreground);
+                    let Some(corners) = Self::layout_range_corners(decoration.range(), last_layout)
+                    else {
+                        continue;
+                    };
+                    let origin = bounds.origin + point(last_layout.line_number_width, px(0.));
+                    let mut builder = gpui::PathBuilder::stroke(px(1.5));
+                    let mut has_segments = false;
+                    for corners in corners {
+                        let left = (origin.x + corners.bottom_left.x).max(content_mask.left());
+                        let right = (origin.x + corners.bottom_right.x).min(content_mask.right());
+                        let y = origin.y + corners.bottom_left.y - px(3.);
+                        if left < right && y >= content_mask.top() && y <= content_mask.bottom() {
+                            builder.move_to(point(left, y));
+                            builder.line_to(point(right, y));
+                            has_segments = true;
+                        }
+                    }
+                    if has_segments && let Ok(path) = builder.build() {
+                        frames.push((path, color));
+                    }
+                }
                 RangeDecorationStyle::Frame => {
                     let color = decoration.color().unwrap_or(state.editor_style.foreground);
                     let Some(corners) = Self::layout_range_corners(decoration.range(), last_layout)
@@ -5924,7 +5947,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn line_fill_decorations_layout_marked_rows(cx: &mut TestAppContext) {
+    fn line_fill_and_underline_decorations_layout_marked_rows(cx: &mut TestAppContext) {
         let text = "first\nsecond\n";
         let (editor, window) = decoration_editor(cx, text, false);
         let mut cx = VisualTestContext::from_window(window.into(), cx);
@@ -5934,6 +5957,9 @@ mod tests {
                     vec![
                         RangeDecoration::new(6..text.len())
                             .with_style(RangeDecorationStyle::LineFill),
+                        RangeDecoration::new(6..text.len())
+                            .with_style(RangeDecorationStyle::Underline)
+                            .with_color(gpui::red()),
                     ],
                     cx,
                 );
@@ -5950,7 +5976,7 @@ mod tests {
                 cx,
             );
             assert_eq!(fills.len(), 1);
-            assert!(frames.is_empty());
+            assert_eq!(frames.len(), 1);
         });
     }
 
@@ -6162,11 +6188,7 @@ mod tests {
                 None,
                 cx,
             );
-            let colors: Vec<_> = marks
-                .marks
-                .iter()
-                .map(|mark| mark.background)
-                .collect();
+            let colors: Vec<_> = marks.marks.iter().map(|mark| mark.background).collect();
             assert_eq!(
                 colors[..3],
                 [gpui::blue().into(), gpui::blue().into(), gpui::red().into()],

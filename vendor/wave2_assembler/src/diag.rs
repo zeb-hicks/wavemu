@@ -1,5 +1,6 @@
 use crate::{lexer::Span, source::Source};
 use core::fmt;
+use std::ops::Range;
 
 pub struct Context {
     source: Source,
@@ -30,10 +31,16 @@ impl Context {
         self.had_errs
     }
 
-    pub fn formatted_diagnostics(&self) -> Vec<String> {
+    pub fn formatted_diagnostics_with_spans(&self) -> Vec<(String, String, Range<usize>)> {
         self.diags
             .iter()
-            .map(|diagnostic| diagnostic.format(self))
+            .map(|diagnostic| {
+                (
+                    diagnostic.format(self),
+                    diagnostic.message().to_owned(),
+                    diagnostic.span.low() as usize..diagnostic.span.high() as usize,
+                )
+            })
             .collect()
     }
 
@@ -111,6 +118,10 @@ impl Diagnostic {
 
     pub fn span(&self) -> Span {
         self.span
+    }
+
+    pub fn message(&self) -> &str {
+        &self.msg
     }
 
     fn format(&self, ctx: &Context) -> String {

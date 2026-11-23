@@ -6,7 +6,7 @@ mod parser;
 mod reader;
 mod source;
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, ops::Range};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssembledProgram {
@@ -15,7 +15,26 @@ pub struct AssembledProgram {
     pub source_map: BTreeMap<usize, u16>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssemblyDiagnostic {
+    pub message: String,
+    pub formatted_message: String,
+    pub span: Range<usize>,
+}
+
 pub fn assemble(source: &str) -> Result<AssembledProgram, String> {
+    assemble_with_diagnostics(source).map_err(|diagnostics| {
+        diagnostics
+            .into_iter()
+            .map(|diagnostic| diagnostic.formatted_message)
+            .collect::<Vec<_>>()
+            .join("\n")
+    })
+}
+
+pub fn assemble_with_diagnostics(
+    source: &str,
+) -> Result<AssembledProgram, Vec<AssemblyDiagnostic>> {
     let filename = "program.w2s".to_owned();
     let source_info = source::Source::new_from_string(&source.to_owned(), &filename);
     let mut context = diag::Context::new(source_info);
@@ -23,7 +42,9 @@ pub fn assemble(source: &str) -> Result<AssembledProgram, String> {
         Ok(parser) => parser,
         Err(diagnostic) => {
             context.add_diag(diagnostic);
-            return Err(context.formatted_diagnostics().join("\n"));
+            return Err(to_assembly_diagnostics(
+                context.formatted_diagnostics_with_spans(),
+            ));
         }
     };
 
@@ -44,11 +65,19 @@ pub fn assemble(source: &str) -> Result<AssembledProgram, String> {
     }
 
     if context.had_errs() {
-        return Err(context.formatted_diagnostics().join("\n"));
+        return Err(to_assembly_diagnostics(
+            context.formatted_diagnostics_with_spans(),
+        ));
     }
 
-    let (code, source_spans) = codegen::gen_with_source_map(&instructions)
-        .map_err(|diagnostic| context.format_diagnostic(&diagnostic))?;
+    let (code, source_spans) =
+        codegen::gen_with_source_map(&instructions).map_err(|diagnostic| {
+            vec![AssemblyDiagnostic {
+                message: diagnostic.message().to_owned(),
+                formatted_message: context.format_diagnostic(&diagnostic),
+                span: diagnostic.span().low() as usize..diagnostic.span().high() as usize,
+            }]
+        })?;
     let mut source_map = BTreeMap::new();
     for (offset, address) in source_spans {
         let line = source.as_bytes()[..offset as usize]
@@ -63,6 +92,19 @@ pub fn assemble(source: &str) -> Result<AssembledProgram, String> {
         code,
         source_map,
     })
+}
+
+fn to_assembly_diagnostics(
+    diagnostics: Vec<(String, String, Range<usize>)>,
+) -> Vec<AssemblyDiagnostic> {
+    diagnostics
+        .into_iter()
+        .map(|(formatted_message, message, span)| AssemblyDiagnostic {
+            message,
+            formatted_message,
+            span,
+        })
+        .collect()
 }
 
 fn parse_memory_section(source: &str) -> Vec<u16> {

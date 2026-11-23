@@ -1,4 +1,5 @@
 use super::*;
+use waveasm::assemble;
 
 #[test]
 fn assembles_upstream_syntax_and_memory_section() {
@@ -13,6 +14,47 @@ fn assembles_upstream_syntax_and_memory_section() {
 fn reports_upstream_parser_diagnostics() {
     let error = assemble("mov r0, unknown").unwrap_err();
     assert!(error.contains("program.w2s:1:"));
+
+    let source = "mov r0, unknown";
+    let diagnostics = assemble_with_diagnostics(source).unwrap_err();
+    assert_eq!(&source[diagnostics[0].span.clone()], "unknown");
+    assert!(!diagnostics[0].message.contains("program.w2s"));
+    assert!(!diagnostics[0].message.contains('\n'));
+    assert!(diagnostics[0].formatted_message.contains("program.w2s:1:"));
+}
+
+#[test]
+fn compiler_error_spans_map_to_utf16_editor_positions() {
+    let source = "😀 bad\nnext";
+    let error = AssemblyDiagnostic {
+        message: "invalid token".to_owned(),
+        formatted_message: "invalid token\n  program.w2s:1:0  bad".to_owned(),
+        span: 5..8,
+    };
+    let diagnostics = compiler_diagnostics(source, std::slice::from_ref(&error));
+
+    assert_eq!(
+        diagnostics[0].range,
+        Position {
+            line: 0,
+            character: 3
+        }..Position {
+            line: 0,
+            character: 6
+        }
+    );
+
+    let red = gpui_kit::Hsla::from(gpui_kit::rgb(0xef4444));
+    let underlines = compiler_error_underlines(source, std::slice::from_ref(&error), red);
+    assert_eq!(underlines[0].range(), &(5..8));
+    assert_eq!(underlines[0].style(), RangeDecorationStyle::Underline);
+    assert_eq!(underlines[0].color(), Some(red));
+
+    let highlights =
+        compiler_range_highlights(source, std::slice::from_ref(&error), red.alpha(0.18));
+    assert_eq!(highlights[0].range(), &(5..8));
+    assert_eq!(highlights[0].style(), RangeDecorationStyle::Fill);
+    assert_eq!(highlights[0].color(), Some(red.alpha(0.18)));
 }
 
 #[test]

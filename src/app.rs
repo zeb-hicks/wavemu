@@ -5,14 +5,16 @@ use std::{
     time::Duration,
 };
 
+use gpui_kit::base::input::{Diagnostic, DiagnosticSeverity, Position};
 use gpui_kit::base::input::{
     GutterClickEvent, GutterDecoration, GutterDecorationCollection, GutterDecorationShape,
     InputEvent, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle,
 };
+use gpui_kit::component::Theme;
 use gpui_kit::component::input::{EditorState, InputState};
 use gpui_kit::{App, Context, Entity, Subscription, Window, prelude::*, px};
 use meivm2::{SimulationVM, VMAccessPriv};
-use waveasm::{AssembledProgram, assemble};
+use waveasm::{AssembledProgram, AssemblyDiagnostic, assemble_with_diagnostics};
 
 mod syntax;
 mod theme;
@@ -29,6 +31,7 @@ const TICK_RATE_STEP: u32 = 10;
 const MIN_TICK_RATE: u32 = 1;
 const MAX_TICK_RATE: u32 = 10_000;
 const RUN_UPDATE_INTERVAL: Duration = Duration::from_millis(16);
+const AUTO_COMPILE_DEBOUNCE: Duration = Duration::from_millis(500);
 const MAX_TICKS_PER_UPDATE: usize = 256;
 
 pub(crate) fn install_theme(cx: &mut App) {
@@ -57,6 +60,8 @@ pub(crate) struct WaveApp {
     breakpoint_decorations: GutterDecorationCollection,
     execution_line_decorations: RangeDecorationCollection,
     execution_gutter_decorations: GutterDecorationCollection,
+    compiler_range_highlights: RangeDecorationCollection,
+    compiler_underlines: RangeDecorationCollection,
     _breakpoint_subscription: Subscription,
     _editor_change_subscription: Subscription,
     tick_rate_input: Entity<InputState>,
@@ -64,9 +69,11 @@ pub(crate) struct WaveApp {
     vm: Box<SimulationVM>,
     executing_instruction: Option<u16>,
     program: Option<AssembledProgram>,
+    pending_auto_program: Option<(AssembledProgram, String)>,
     loaded_source: Option<String>,
     run_state: VmRunState,
     run_generation: u64,
+    compile_generation: u64,
     status: String,
 }
 
@@ -85,14 +92,27 @@ impl WaveApp {
             );
             state
         });
-        let (breakpoint_decorations, execution_line_decorations, execution_gutter_decorations) =
-            editor.update(cx, |state, cx| {
-                state.set_gutter_decorations_width(px(40.), cx);
-                let execution_gutter = state.create_gutter_decorations_collection(Vec::new(), cx);
-                let breakpoints = state.create_gutter_decorations_collection(Vec::new(), cx);
-                let execution_line = state.create_range_decorations_collection(Vec::new(), cx);
-                (breakpoints, execution_line, execution_gutter)
-            });
+        let (
+            breakpoint_decorations,
+            execution_line_decorations,
+            execution_gutter_decorations,
+            compiler_range_highlights,
+            compiler_underlines,
+        ) = editor.update(cx, |state, cx| {
+            state.set_gutter_decorations_width(px(40.), cx);
+            let execution_gutter = state.create_gutter_decorations_collection(Vec::new(), cx);
+            let breakpoints = state.create_gutter_decorations_collection(Vec::new(), cx);
+            let execution_line = state.create_range_decorations_collection(Vec::new(), cx);
+            let compiler_highlights = state.create_range_decorations_collection(Vec::new(), cx);
+            let compiler_underlines = state.create_range_decorations_collection(Vec::new(), cx);
+            (
+                breakpoints,
+                execution_line,
+                execution_gutter,
+                compiler_highlights,
+                compiler_underlines,
+            )
+        });
         let click_decorations = breakpoint_decorations.clone();
         let breakpoint_subscription =
             cx.subscribe(&editor, move |_, _, event: &GutterClickEvent, cx| {
@@ -115,10 +135,15 @@ impl WaveApp {
                     .collect();
                 click_decorations.set(decorations, cx);
             });
+        let changed_underlines = compiler_underlines.clone();
+        let changed_highlights = compiler_range_highlights.clone();
         let editor_change_subscription =
-            cx.subscribe(&editor, |this, _, event: &InputEvent, cx| {
+            cx.subscribe(&editor, move |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.update_execution_line(cx);
+                    changed_underlines.clear(cx);
+                    changed_highlights.clear(cx);
+                    this.schedule_auto_compile(cx);
                 }
             });
         let tick_rate_input = cx.new(|cx| {
@@ -135,6 +160,8 @@ impl WaveApp {
             breakpoint_decorations,
             execution_line_decorations,
             execution_gutter_decorations,
+            compiler_range_highlights,
+            compiler_underlines,
             _breakpoint_subscription: breakpoint_subscription,
             _editor_change_subscription: editor_change_subscription,
             tick_rate_input,
@@ -142,33 +169,124 @@ impl WaveApp {
             vm: SimulationVM::new(),
             executing_instruction: None,
             program: None,
+            pending_auto_program: None,
             loaded_source: None,
             run_state: VmRunState::Halted,
             run_generation: 0,
+            compile_generation: 0,
             status: "Edit the sample, then assemble and load it.".to_owned(),
         }
     }
 
     fn compile_and_load(&mut self, cx: &mut Context<Self>) {
+        self.compile_current_source(true, cx);
+    }
+
+    fn schedule_auto_compile(&mut self, cx: &mut Context<Self>) {
+        self.compile_generation = self.compile_generation.wrapping_add(1);
+        self.pending_auto_program = None;
+        let compile_generation = self.compile_generation;
+
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(AUTO_COMPILE_DEBOUNCE).await;
+
+            let Some(entity) = this.upgrade() else {
+                return;
+            };
+            entity.update(cx, |this, cx| {
+                if this.compile_generation == compile_generation {
+                    this.compile_current_source(false, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn compile_current_source(&mut self, load_while_running: bool, cx: &mut Context<Self>) {
         let source = self.editor.read(cx).text().to_string();
-        match assemble(&source) {
+        if load_while_running {
+            self.pending_auto_program = None;
+        }
+        match assemble_with_diagnostics(&source) {
             Ok(program) => {
+                self.update_compiler_diagnostics(&source, &[], cx);
                 if program.code.len() > (0x0100 - CODE_START) as usize {
                     self.status = "Program exceeds the 192-word private code region.".to_owned();
+                } else if load_while_running || self.run_state != VmRunState::Running {
+                    self.load_compiled_program(program, source, cx);
                 } else {
-                    self.load_program(&program, &source);
+                    self.pending_auto_program = Some((program.clone(), source));
                     self.status = format!(
-                        "Assembled and loaded {} code words and {} memory words.",
+                        "Assembled {} code words and {} memory words; halt the CPU to load.",
                         program.code.len(),
                         program.memory.len()
                     );
-                    self.program = Some(program);
-                    self.update_execution_line(cx);
                 }
             }
-            Err(message) => self.status = message,
+            Err(diagnostics) => {
+                self.update_compiler_diagnostics(&source, &diagnostics, cx);
+                self.status = diagnostics
+                    .iter()
+                    .map(|diagnostic| diagnostic.formatted_message.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+            }
         }
         cx.notify();
+    }
+
+    fn update_compiler_diagnostics(
+        &mut self,
+        source: &str,
+        diagnostics: &[AssemblyDiagnostic],
+        cx: &mut Context<Self>,
+    ) {
+        let diagnostics_to_apply = compiler_diagnostics(source, diagnostics);
+        let underline_color = Theme::global(cx).danger_foreground;
+        self.compiler_range_highlights.set(
+            compiler_range_highlights(source, diagnostics, underline_color.alpha(0.18)),
+            cx,
+        );
+        self.compiler_underlines.set(
+            compiler_error_underlines(source, diagnostics, underline_color),
+            cx,
+        );
+        self.editor.update(cx, |state, cx| {
+            if let Some(diagnostic_set) = state.diagnostics_mut() {
+                diagnostic_set.clear();
+                diagnostic_set.extend(diagnostics_to_apply);
+                cx.notify();
+            }
+        });
+    }
+
+    fn load_compiled_program(
+        &mut self,
+        program: AssembledProgram,
+        source: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.load_program(&program, &source);
+        self.status = format!(
+            "Assembled and loaded {} code words and {} memory words.",
+            program.code.len(),
+            program.memory.len()
+        );
+        self.program = Some(program);
+        self.update_execution_line(cx);
+    }
+
+    fn load_pending_program_if_halted(&mut self, cx: &mut Context<Self>) {
+        if self.run_state == VmRunState::Running {
+            return;
+        }
+
+        let Some((program, source)) = self.pending_auto_program.take() else {
+            return;
+        };
+        if self.editor.read(cx).text().to_string() == source {
+            self.load_compiled_program(program, source, cx);
+        }
     }
 
     fn load_program(&mut self, program: &AssembledProgram, source: &str) {
@@ -198,6 +316,7 @@ impl WaveApp {
         self.vm.user_halt(USER_ID);
         self.run_state = VmRunState::Halted;
         self.status = "Executed one Wave2 tick.".to_owned();
+        self.load_pending_program_if_halted(cx);
         self.update_execution_line(cx);
         cx.notify();
     }
@@ -274,6 +393,7 @@ impl WaveApp {
                         this.vm.user_halt(USER_ID);
                         this.run_state = VmRunState::Halted;
                         this.status = "Source changed; assemble it before continuing.".to_owned();
+                        this.load_pending_program_if_halted(cx);
                         this.update_execution_line(cx);
                         cx.notify();
                         return false;
@@ -301,6 +421,7 @@ impl WaveApp {
                             this.vm.user_halt(USER_ID);
                             this.run_state = VmRunState::Breakpoint(pc);
                             this.status = format!("Stopped at breakpoint 0x{pc:04X}.");
+                            this.load_pending_program_if_halted(cx);
                             this.update_execution_line(cx);
                             cx.notify();
                             return false;
@@ -317,6 +438,7 @@ impl WaveApp {
                         {
                             this.run_state = VmRunState::Halted;
                             this.status = "CPU halted.".to_owned();
+                            this.load_pending_program_if_halted(cx);
                             this.update_execution_line(cx);
                             cx.notify();
                             return false;
@@ -351,6 +473,7 @@ impl WaveApp {
             self.run_state = VmRunState::Halted;
             self.status = "Assemble a program before restarting.".to_owned();
         }
+        self.load_pending_program_if_halted(cx);
         self.update_execution_line(cx);
         cx.notify();
     }
@@ -360,6 +483,7 @@ impl WaveApp {
         self.vm.user_halt(USER_ID);
         self.run_state = VmRunState::Halted;
         self.status = "CPU halted.".to_owned();
+        self.load_pending_program_if_halted(cx);
         self.update_execution_line(cx);
         cx.notify();
     }
@@ -471,6 +595,88 @@ fn parse_tick_rate(value: &str) -> Option<u32> {
         .parse::<u32>()
         .ok()
         .filter(|rate| (MIN_TICK_RATE..=MAX_TICK_RATE).contains(rate))
+}
+
+fn compiler_diagnostics(source: &str, errors: &[AssemblyDiagnostic]) -> Vec<Diagnostic> {
+    let ranges = compiler_error_ranges(source, errors);
+    errors
+        .iter()
+        .zip(ranges)
+        .map(|(error, span)| {
+            Diagnostic::new(
+                editor_position(source, span.start)..editor_position(source, span.end),
+                error.message.clone(),
+            )
+            .with_severity(DiagnosticSeverity::Error)
+            .with_source("Wave2 assembler")
+        })
+        .collect()
+}
+
+fn compiler_error_ranges(source: &str, errors: &[AssemblyDiagnostic]) -> Vec<Range<usize>> {
+    errors
+        .iter()
+        .map(|error| non_empty_error_span(source, error.span.clone()))
+        .collect()
+}
+
+fn compiler_error_underlines(
+    source: &str,
+    errors: &[AssemblyDiagnostic],
+    color: gpui_kit::Hsla,
+) -> Vec<RangeDecoration> {
+    compiler_error_ranges(source, errors)
+        .into_iter()
+        .map(|range| {
+            RangeDecoration::new(range)
+                .with_style(RangeDecorationStyle::Underline)
+                .with_color(color)
+        })
+        .collect()
+}
+
+fn compiler_range_highlights(
+    source: &str,
+    errors: &[AssemblyDiagnostic],
+    color: gpui_kit::Hsla,
+) -> Vec<RangeDecoration> {
+    compiler_error_ranges(source, errors)
+        .into_iter()
+        .map(|range| {
+            RangeDecoration::new(range)
+                .with_style(RangeDecorationStyle::Fill)
+                .with_color(color)
+        })
+        .collect()
+}
+
+fn non_empty_error_span(source: &str, span: Range<usize>) -> Range<usize> {
+    let start = span.start.min(source.len());
+    let end = span.end.min(source.len()).max(start);
+    if start < end || source.is_empty() {
+        return start..end;
+    }
+
+    if let Some(character) = source[start..].chars().next() {
+        start..start + character.len_utf8()
+    } else {
+        source[..start]
+            .char_indices()
+            .next_back()
+            .map_or(start..start, |(previous, character)| {
+                previous..previous + character.len_utf8()
+            })
+    }
+}
+
+fn editor_position(source: &str, offset: usize) -> Position {
+    let prefix = &source[..offset];
+    let line = prefix.bytes().filter(|&byte| byte == b'\n').count();
+    let line_start = prefix.rfind('\n').map_or(0, |newline| newline + 1);
+    Position {
+        line: line as u32,
+        character: source[line_start..offset].encode_utf16().count() as u32,
+    }
 }
 
 fn breakpoint_addresses_for_ranges(
