@@ -36,50 +36,43 @@ impl Render for WaveApp {
                             .child(label("Assembly editor | emulator debugger", false)),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .items_end()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(run_state_indicator(self.run_state))
-                                    .child(
-                                        button("Step")
-                                            .id("step")
-                                            .on_click(cx.listener(|this, _, _, cx| this.step(cx))),
-                                    )
-                                    .child(
-                                        button("Run")
-                                            .id("run")
-                                            .on_click(cx.listener(|this, _, _, cx| this.run(cx))),
-                                    )
-                                    .child(
-                                        button("Halt")
-                                            .id("halt")
-                                            .on_click(cx.listener(|this, _, _, cx| this.halt(cx))),
-                                    )
-                                    .child(
-                                        button("Restart").id("restart").on_click(
-                                            cx.listener(|this, _, _, cx| this.restart(cx)),
-                                        ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(label("TICKS / SEC", true))
-                                    .child(
-                                        div()
-                                            .w(px(156.))
-                                            .child(NumberInput::new(&self.tick_rate_input)),
-                                    ),
-                            ),
+                        div().flex().flex_col().items_end().gap_2().child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(run_state_indicator(self.run_state))
+                                .child(
+                                    button("Step")
+                                        .id("step")
+                                        .on_click(cx.listener(|this, _, _, cx| this.step(cx))),
+                                )
+                                .child(
+                                    button("Run")
+                                        .id("run")
+                                        .rounded_tr(px(0.))
+                                        .rounded_br(px(0.))
+                                        .on_click(cx.listener(|this, _, _, cx| this.run(cx))),
+                                )
+                                .child(
+                                    NumberInput::new(&self.tick_rate_input)
+                                        .w(px(174.))
+                                        .rounded_tl(px(0.))
+                                        .rounded_bl(px(0.))
+                                        .suffix(label("t/s", false))
+                                        .accessibility_label("Run tick rate in ticks per second"),
+                                )
+                                .child(
+                                    button("Halt")
+                                        .id("halt")
+                                        .on_click(cx.listener(|this, _, _, cx| this.halt(cx))),
+                                )
+                                .child(
+                                    button("Restart")
+                                        .id("restart")
+                                        .on_click(cx.listener(|this, _, _, cx| this.restart(cx))),
+                                ),
+                        ),
                     ),
             )
             .child(
