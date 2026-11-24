@@ -1,9 +1,9 @@
-use gpui_kit::{IntoElement, div, prelude::*, px};
+use gpui_kit::{Div, IntoElement, div, prelude::*, px};
 use meivm2::{VMAccessPriv, opcode::Opcode};
 
 use crate::app::{CODE_START, WaveApp, theme::Palette};
 
-use super::components::{label, mono_label, panel};
+use super::components::{label, mono_label, panel, vector_register};
 
 pub(super) fn render(app: &WaveApp, palette: &Palette) -> impl IntoElement {
     let (pc, current_word, instruction) = if let Some(user) = app.vm.find_user(crate::app::USER_ID)
@@ -15,13 +15,13 @@ pub(super) fn render(app: &WaveApp, palette: &Palette) -> impl IntoElement {
     } else {
         (CODE_START, 0, "Halt:CatchFire".to_owned())
     };
-    let state_rows = register_rows(app);
+    let registers = register_elements(app, palette);
 
     div()
         .flex()
         .flex_col()
         .gap_4()
-        .w(px(370.))
+        .w(px(420.))
         .child(
             panel("CPU", palette)
                 .child(label(&format!("PC  0x{pc:04X}"), false, palette))
@@ -32,13 +32,8 @@ pub(super) fn render(app: &WaveApp, palette: &Palette) -> impl IntoElement {
                 )),
         )
         .child(
-            panel("REGISTERS", palette).child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .children(state_rows.into_iter().map(|row| mono_label(&row))),
-            ),
+            panel("REGISTERS", palette)
+                .child(div().grid().grid_cols(2).gap_1().children(registers)),
         )
         .child(
             panel("PROGRAM", palette).child(
@@ -62,31 +57,27 @@ pub(super) fn render(app: &WaveApp, palette: &Palette) -> impl IntoElement {
         )
 }
 
-fn register_rows(app: &WaveApp) -> Vec<String> {
+fn register_elements(app: &WaveApp, palette: &Palette) -> Vec<Div> {
     let Some(user) = app.vm.find_user(crate::app::USER_ID) else {
-        return vec!["No CPU state yet".to_owned()];
+        return vec![label("No CPU state yet", false, palette)];
     };
     let proc = &user.proc;
-    let mut rows = proc
-        .cval
-        .iter()
-        .enumerate()
-        .map(|(index, reg)| {
-            format!(
-                "C{index}  {:04X} {:04X} {:04X} {:04X}",
-                reg.x, reg.y, reg.z, reg.w
-            )
-        })
-        .collect::<Vec<_>>();
-    rows.extend(proc.reg.iter().enumerate().map(|(index, reg)| {
-        format!(
-            "R{index}  {:04X} {:04X} {:04X} {:04X}",
-            reg.x, reg.y, reg.z, reg.w
-        )
+    let mut registers = Vec::with_capacity(16);
+    registers.extend(proc.cval.iter().enumerate().map(|(index, reg)| {
+        vector_register(&format!("C{index}"), [reg.x, reg.y, reg.z, reg.w], palette)
     }));
-    rows.push(format!(
-        "RI  {:04X} {:04X} {:04X} {:04X}",
-        proc.ins_ptr.x, proc.ins_ptr.y, proc.ins_ptr.z, proc.ins_ptr.w
+    registers.extend(proc.reg.iter().enumerate().map(|(index, reg)| {
+        vector_register(&format!("R{index}"), [reg.x, reg.y, reg.z, reg.w], palette)
+    }));
+    registers.push(vector_register(
+        "RI",
+        [
+            proc.ins_ptr.x,
+            proc.ins_ptr.y,
+            proc.ins_ptr.z,
+            proc.ins_ptr.w,
+        ],
+        palette,
     ));
-    rows
+    registers
 }
