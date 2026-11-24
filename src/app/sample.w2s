@@ -1,0 +1,102 @@
+.memory
+
+dead beef cafe f00d
+7fff 038c 0394 039c
+00f8 000f
+
+
+.code
+;; Setup
+; init random seed
+mov r0, c0
+mov r1.x, c2.x
+; swizzle r1.yxxx
+mov [c2.x], r1.x
+mov r6.x, r1.x
+; :LOOP
+; Push PC to stack
+
+; Clear r1 and r2
+:LOOP
+zero r1
+zero r2
+wadd r1, r0.x
+wadd r1, r0.w
+rol.w r1, 11 ; rotation a
+wadd r1, r0.x
+wadd r2, r0.y
+rol.w r2, 7 ; rotation b
+; xor seed with its swizzled self
+mov r3, r0
+swizzle r3.zwyx
+xor r0, r3
+; Add rotations back into seed
+swizzle r1.wxww
+wadd r1, r2.x
+swizzle r1.wwxy
+xor r0, r1
+; put random in public register
+set r1, $1000
+; mov r1.x, c1.x
+mov [r1.x], r0
+
+; increment counters
+zero r5
+set r3, $00fc
+mov r5.xy, [r3.x]
+one r4
+add.w r5, r5, r4 ; Increment the counter (stored in r5)
+
+; and counters with limits
+set2 r4, $0020, $0117
+le.w r4, r4, r5
+and r5, r4
+
+mov [r3.x], r5.xy  ; Store the counters in memory
+
+jne r4, :END_COLOR_CYCLE
+
+; cycle ship colour
+mov r6.x, [c2.x]
+rol.w r6, 1
+mov [c2.x], r6.x
+
+; write colour
+mov r3, c1
+swizzle r3.wwww ; SHCC
+
+mov [r3.x], r6.x
+
+:END_COLOR_CYCLE
+swizzle r4.yyyy
+jne r4, :LOOP
+
+
+; :SKIPCOLOR
+
+; ; clear counter
+; zero r5
+; mov [r3.x], r5.xy
+
+; jeq r4, :LOOP
+
+; Ship stuff
+; set ship engine to full controls
+; set r5, $0394
+mov r5.z, c1.z
+swizzle r5.zzzz
+set r3, $003f
+mov [r5.x], r3.x
+; set ship heading to random
+set r5, $038c
+wmov r3, r0.w
+and r3, c1
+mov [r5.x], r3.x
+; set ship speed to random
+set r3, $0384
+mov r4, r0
+set4 r5, $0000, $7fff, $0000, $0000
+and r4, r5
+mov [r3.x+], r4.xyzw
+; jump back to loop point
+jmp :LOOP

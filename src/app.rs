@@ -1,11 +1,5 @@
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    ops::Range,
-    rc::Rc,
-    time::Duration,
-};
+use std::{collections::BTreeSet, rc::Rc, time::Duration};
 
-use gpui_kit::base::input::{Diagnostic, DiagnosticSeverity, Position};
 use gpui_kit::base::input::{
     GutterClickEvent, GutterDecoration, GutterDecorationCollection, GutterDecorationShape,
     InputEvent, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle,
@@ -16,23 +10,27 @@ use gpui_kit::{App, Context, Entity, Subscription, Window, prelude::*, px};
 use meivm2::{SimulationVM, VMAccessPriv};
 use waveasm::{AssembledProgram, AssemblyDiagnostic, assemble_with_diagnostics};
 
+mod diagnostics;
+mod source_map;
 mod syntax;
 mod theme;
 mod ui;
 
-const SAMPLE: &str = "; C6 starts with the vector [11, 5, 0, 0]\n\
-mov r0, c6\n\
-add.w r0, r0, c6\n\
-halt\n";
+use diagnostics::{compiler_diagnostics, compiler_error_underlines, compiler_range_highlights};
+use source_map::{breakpoint_addresses_for_ranges, source_line_for_address, source_line_range};
+
+const SAMPLE: &str = include_str!("app/sample.w2s");
 const USER_ID: u64 = 0;
 const CODE_START: u16 = 0x0040;
 const DEFAULT_TICK_RATE: u32 = 1000;
 const TICK_RATE_STEP: u32 = 10;
 const MIN_TICK_RATE: u32 = 1;
 const MAX_TICK_RATE: u32 = 10_000;
+const MAX_TICKS_PER_UPDATE: usize = 256;
 const RUN_UPDATE_INTERVAL: Duration = Duration::from_millis(16);
 const AUTO_COMPILE_DEBOUNCE: Duration = Duration::from_millis(500);
-const MAX_TICKS_PER_UPDATE: usize = 256;
+const JUMP_LANE_SPACING: f32 = 8.;
+const MIN_JUMP_LANES: usize = 4;
 
 pub(crate) fn install_theme(cx: &mut App) {
     theme::install(cx);
@@ -58,6 +56,7 @@ impl VmRunState {
 pub(crate) struct WaveApp {
     editor: Entity<EditorState>,
     breakpoint_decorations: GutterDecorationCollection,
+    jump_decorations: GutterDecorationCollection,
     execution_line_decorations: RangeDecorationCollection,
     execution_gutter_decorations: GutterDecorationCollection,
     compiler_range_highlights: RangeDecorationCollection,
@@ -94,6 +93,7 @@ impl WaveApp {
         });
         let (
             breakpoint_decorations,
+            jump_decorations,
             execution_line_decorations,
             execution_gutter_decorations,
             compiler_range_highlights,
@@ -102,11 +102,14 @@ impl WaveApp {
             state.set_gutter_decorations_width(px(40.), cx);
             let execution_gutter = state.create_gutter_decorations_collection(Vec::new(), cx);
             let breakpoints = state.create_gutter_decorations_collection(Vec::new(), cx);
+            let jumps = state.create_gutter_decorations_collection(Vec::new(), cx);
+            state.set_gutter_decorations_after_line_numbers_width(jump_gutter_width(0), cx);
             let execution_line = state.create_range_decorations_collection(Vec::new(), cx);
             let compiler_highlights = state.create_range_decorations_collection(Vec::new(), cx);
             let compiler_underlines = state.create_range_decorations_collection(Vec::new(), cx);
             (
                 breakpoints,
+                jumps,
                 execution_line,
                 execution_gutter,
                 compiler_highlights,
@@ -143,6 +146,7 @@ impl WaveApp {
                     this.update_execution_line(cx);
                     changed_underlines.clear(cx);
                     changed_highlights.clear(cx);
+                    this.clear_jump_decorations(cx);
                     this.schedule_auto_compile(cx);
                 }
             });
@@ -155,9 +159,10 @@ impl WaveApp {
                 .validate(|value, _| parse_tick_rate(value).is_some())
         });
 
-        Self {
+        let mut app = Self {
             editor,
             breakpoint_decorations,
+            jump_decorations,
             execution_line_decorations,
             execution_gutter_decorations,
             compiler_range_highlights,
@@ -175,7 +180,9 @@ impl WaveApp {
             run_generation: 0,
             compile_generation: 0,
             status: "Edit the sample, then assemble and load it.".to_owned(),
-        }
+        };
+        app.compile_and_load(cx);
+        app
     }
 
     fn compile_and_load(&mut self, cx: &mut Context<Self>) {
@@ -210,6 +217,7 @@ impl WaveApp {
         match assemble_with_diagnostics(&source) {
             Ok(program) => {
                 self.update_compiler_diagnostics(&source, &[], cx);
+                self.update_jump_decorations(&source, &program, cx);
                 if program.code.len() > (0x0100 - CODE_START) as usize {
                     self.status = "Program exceeds the 192-word private code region.".to_owned();
                 } else if load_while_running || self.run_state != VmRunState::Running {
@@ -224,6 +232,7 @@ impl WaveApp {
                 }
             }
             Err(diagnostics) => {
+                self.clear_jump_decorations(cx);
                 self.update_compiler_diagnostics(&source, &diagnostics, cx);
                 self.status = diagnostics
                     .iter()
@@ -257,6 +266,60 @@ impl WaveApp {
                 diagnostic_set.extend(diagnostics_to_apply);
                 cx.notify();
             }
+        });
+    }
+
+    fn update_jump_decorations(
+        &mut self,
+        source: &str,
+        program: &AssembledProgram,
+        cx: &mut Context<Self>,
+    ) {
+        let conditional_color = theme::jump_conditional_color();
+        let unconditional_color = theme::jump_unconditional_color(cx);
+        let jumps = source_map::labelled_jumps(source, &program.source_map);
+        let lane_count = jumps
+            .iter()
+            .map(|jump| jump.lane + 1)
+            .max()
+            .unwrap_or_default();
+        let width = jump_gutter_width(lane_count);
+        let decorations = jumps
+            .into_iter()
+            .filter_map(|jump| {
+                let source_range = source_line_range(source, jump.source_line)?;
+                let target_range = source_line_range(source, jump.target_line)?;
+                let color = if jump.conditional {
+                    conditional_color
+                } else {
+                    unconditional_color
+                };
+                let (first, last) = if jump.source_line <= jump.target_line {
+                    (&source_range, &target_range)
+                } else {
+                    (&target_range, &source_range)
+                };
+
+                Some(
+                    GutterDecoration::new(first.start..last.end)
+                        .with_color(color)
+                        .with_shape(GutterDecorationShape::JumpArrow)
+                        .after_line_numbers()
+                        .with_lane(jump.lane)
+                        .with_jump_arrow_source_at_top(jump.source_line <= jump.target_line),
+                )
+            })
+            .collect();
+        self.jump_decorations.set(decorations, cx);
+        self.editor.update(cx, |state, cx| {
+            state.set_gutter_decorations_after_line_numbers_width(width, cx);
+        });
+    }
+
+    fn clear_jump_decorations(&mut self, cx: &mut Context<Self>) {
+        self.jump_decorations.clear(cx);
+        self.editor.update(cx, |state, cx| {
+            state.set_gutter_decorations_after_line_numbers_width(jump_gutter_width(0), cx);
         });
     }
 
@@ -597,127 +660,9 @@ fn parse_tick_rate(value: &str) -> Option<u32> {
         .filter(|rate| (MIN_TICK_RATE..=MAX_TICK_RATE).contains(rate))
 }
 
-fn compiler_diagnostics(source: &str, errors: &[AssemblyDiagnostic]) -> Vec<Diagnostic> {
-    let ranges = compiler_error_ranges(source, errors);
-    errors
-        .iter()
-        .zip(ranges)
-        .map(|(error, span)| {
-            Diagnostic::new(
-                editor_position(source, span.start)..editor_position(source, span.end),
-                error.message.clone(),
-            )
-            .with_severity(DiagnosticSeverity::Error)
-            .with_source("Wave2 assembler")
-        })
-        .collect()
-}
-
-fn compiler_error_ranges(source: &str, errors: &[AssemblyDiagnostic]) -> Vec<Range<usize>> {
-    errors
-        .iter()
-        .map(|error| non_empty_error_span(source, error.span.clone()))
-        .collect()
-}
-
-fn compiler_error_underlines(
-    source: &str,
-    errors: &[AssemblyDiagnostic],
-    color: gpui_kit::Hsla,
-) -> Vec<RangeDecoration> {
-    compiler_error_ranges(source, errors)
-        .into_iter()
-        .map(|range| {
-            RangeDecoration::new(range)
-                .with_style(RangeDecorationStyle::Underline)
-                .with_color(color)
-        })
-        .collect()
-}
-
-fn compiler_range_highlights(
-    source: &str,
-    errors: &[AssemblyDiagnostic],
-    color: gpui_kit::Hsla,
-) -> Vec<RangeDecoration> {
-    compiler_error_ranges(source, errors)
-        .into_iter()
-        .map(|range| {
-            RangeDecoration::new(range)
-                .with_style(RangeDecorationStyle::Fill)
-                .with_color(color)
-        })
-        .collect()
-}
-
-fn non_empty_error_span(source: &str, span: Range<usize>) -> Range<usize> {
-    let start = span.start.min(source.len());
-    let end = span.end.min(source.len()).max(start);
-    if start < end || source.is_empty() {
-        return start..end;
-    }
-
-    if let Some(character) = source[start..].chars().next() {
-        start..start + character.len_utf8()
-    } else {
-        source[..start]
-            .char_indices()
-            .next_back()
-            .map_or(start..start, |(previous, character)| {
-                previous..previous + character.len_utf8()
-            })
-    }
-}
-
-fn editor_position(source: &str, offset: usize) -> Position {
-    let prefix = &source[..offset];
-    let line = prefix.bytes().filter(|&byte| byte == b'\n').count();
-    let line_start = prefix.rfind('\n').map_or(0, |newline| newline + 1);
-    Position {
-        line: line as u32,
-        character: source[line_start..offset].encode_utf16().count() as u32,
-    }
-}
-
-fn breakpoint_addresses_for_ranges(
-    source: &str,
-    ranges: &[Range<usize>],
-    source_map: &BTreeMap<usize, u16>,
-) -> BTreeSet<u16> {
-    ranges
-        .iter()
-        .filter_map(|range| {
-            let offset = range.start.min(source.len());
-            let line = source.as_bytes()[..offset]
-                .iter()
-                .filter(|&&byte| byte == b'\n')
-                .count();
-            source_map.get(&line).copied()
-        })
-        .collect()
-}
-
-fn source_line_for_address(source_map: &BTreeMap<usize, u16>, address: u16) -> Option<usize> {
-    source_map
-        .iter()
-        .filter_map(|(&line, &mapped_address)| {
-            (mapped_address <= address).then_some((mapped_address, line))
-        })
-        .max()
-        .map(|(_, line)| line)
-}
-
-fn source_line_range(source: &str, line: usize) -> Option<Range<usize>> {
-    let mut start = 0;
-    for _ in 0..line {
-        start += source.get(start..)?.find('\n')? + 1;
-    }
-
-    let end = source
-        .get(start..)?
-        .find('\n')
-        .map_or(source.len(), |newline| start + newline + 1);
-    Some(start..end)
+fn jump_gutter_width(lane_count: usize) -> gpui_kit::Pixels {
+    let lanes = lane_count.max(MIN_JUMP_LANES);
+    px((lanes as f32 + 1.) * JUMP_LANE_SPACING + 4.)
 }
 
 #[cfg(test)]

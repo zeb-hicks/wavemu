@@ -54,6 +54,7 @@ fn diagnostic_highlight_style(
 #[derive(Default)]
 struct GutterDecorationLayout {
     marks: Vec<PaintQuad>,
+    paths: Vec<(Path, Hsla)>,
     labels: Vec<GutterDecorationLabel>,
 }
 
@@ -69,8 +70,9 @@ pub(super) const RIGHT_MARGIN: Pixels = px(10.);
 pub(super) const LINE_NUMBER_RIGHT_MARGIN: Pixels = px(6.);
 const FOLD_ICON_WIDTH: Pixels = px(14.);
 const FOLD_ICON_HITBOX_WIDTH: Pixels = px(18.);
-/// Space between the gutter decoration strip and the line numbers.
+/// Space between the left gutter decoration strip and the line numbers.
 const GUTTER_DECORATION_GAP: Pixels = px(4.);
+const GUTTER_LANE_SPACING: f32 = 8.;
 /// Height of the pill an empty gutter decoration paints on a line boundary.
 const GUTTER_BOUNDARY_MARK_HEIGHT: Pixels = px(8.);
 const MIN_OVERVIEW_RULER_MARK_HEIGHT: Pixels = px(6.);
@@ -1757,9 +1759,15 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         } else {
             0
         };
-        let (number_width, gap) =
+        let (number_width, measured_gap) =
             self.line_number_renderer
                 .measure_line_numbers(line_number_len, style, window);
+        let after_line_numbers_width = state.extras.gutter_decorations_after_line_numbers_width();
+        let gap = if state.mode.line_number() && after_line_numbers_width.is_some() {
+            px(0.)
+        } else {
+            measured_gap
+        };
 
         let mut line_number_width = if state.mode.line_number() {
             number_width + gap
@@ -1776,6 +1784,10 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
 
         if let Some(width) = state.extras.gutter_decorations_width() {
             line_number_width += width + GUTTER_DECORATION_GAP;
+        }
+
+        if let Some(width) = after_line_numbers_width {
+            line_number_width += width;
         }
 
         (line_number_width, gap)
@@ -1939,9 +1951,11 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         cx: &App,
     ) -> GutterDecorationLayout {
         let state = self.state.read(cx);
-        let Some(width) = state.extras.gutter_decorations_width() else {
+        let before_width = state.extras.gutter_decorations_width();
+        let after_width = state.extras.gutter_decorations_after_line_numbers_width();
+        if before_width.is_none() && after_width.is_none() {
             return GutterDecorationLayout::default();
-        };
+        }
         let line_height = last_layout.line_height;
         let span = visible_buffer_span(&state.text, &state.display_map, &last_layout.visible_range);
         let top = |row: usize| {
@@ -1950,7 +1964,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 .map_or(px(0.), |(_, height)| height);
             bounds.origin.y + last_layout.display_row_y(row) + ghost
         };
-        let bar = |rows: Range<usize>, color: Hsla| {
+        let bar = |origin_x: Pixels, width: Pixels, rows: Range<usize>, color: Hsla| {
             let bottom = top(rows.end.saturating_sub(1).max(rows.start)) + line_height;
             fill(
                 Bounds::from_corners(
@@ -1960,19 +1974,99 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 color,
             )
         };
-        let circle = |row: usize, color: Hsla| {
+        let circle = |origin_x: Pixels,
+                      width: Pixels,
+                      lane_offset: Pixels,
+                      after_line_numbers: bool,
+                      row: usize,
+                      color: Hsla| {
             let diameter = px(8.).min(width);
+            let x = if after_line_numbers {
+                origin_x + width - lane_offset - diameter
+            } else {
+                origin_x + (width - diameter).half()
+            };
             fill(
                 Bounds::new(
-                    point(
-                        origin_x + (width - diameter).half(),
-                        top(row) + (line_height - diameter).half(),
-                    ),
+                    point(x, top(row) + (line_height - diameter).half()),
                     size(diameter, diameter),
                 ),
                 color,
             )
             .corner_radii(diameter.half())
+        };
+        let line = |origin_x: Pixels,
+                    width: Pixels,
+                    lane_offset: Pixels,
+                    after_line_numbers: bool,
+                    rows: Range<usize>,
+                    color: Hsla| {
+            let line_width = px(2.).min(width);
+            let x = if after_line_numbers {
+                origin_x + width - lane_offset - line_width
+            } else {
+                origin_x + (width - line_width).half()
+            };
+            let bottom = top(rows.end.saturating_sub(1).max(rows.start)) + line_height;
+            fill(
+                Bounds::from_corners(point(x, top(rows.start)), point(x + line_width, bottom)),
+                color,
+            )
+        };
+        let jump_arrow = |origin_x: Pixels,
+                          width: Pixels,
+                          lane_offset: Pixels,
+                          after_line_numbers: bool,
+                          rows: Range<usize>,
+                          source_at_top: bool|
+         -> Option<(Path, Path)> {
+            if !after_line_numbers {
+                return None;
+            }
+            let top_row = rows.start;
+            let bottom_row = rows.end.saturating_sub(1).max(top_row);
+            let (source_row, target_row) = if source_at_top {
+                (top_row, bottom_row)
+            } else {
+                (bottom_row, top_row)
+            };
+            let source_y = top(source_row) + line_height.half();
+            let target_y = top(target_row) + line_height.half();
+            let gutter_right = origin_x + width;
+            let radius = px(GUTTER_LANE_SPACING);
+            let rail_x = gutter_right - radius * 2. - lane_offset;
+            let arrow_base_x = gutter_right - px(6.);
+
+            let mut shaft = gpui::PathBuilder::stroke(px(1.5));
+            shaft.move_to(point(gutter_right, source_y));
+            if source_row == target_row {
+                shaft.line_to(point(arrow_base_x, target_y));
+            } else {
+                let source_arc_y = if source_at_top {
+                    source_y + radius
+                } else {
+                    source_y - radius
+                };
+                let target_arc_y = if source_at_top {
+                    target_y - radius
+                } else {
+                    target_y + radius
+                };
+                shaft.line_to(point(rail_x + radius, source_y));
+                shaft.curve_to(point(rail_x, source_arc_y), point(rail_x, source_y));
+                shaft.line_to(point(rail_x, target_arc_y));
+                shaft.curve_to(point(rail_x + radius, target_y), point(rail_x, target_y));
+                shaft.line_to(point(arrow_base_x, target_y));
+            }
+            let shaft = shaft.build().ok()?;
+
+            let mut head = gpui::PathBuilder::fill();
+            head.move_to(point(gutter_right, target_y));
+            head.line_to(point(arrow_base_x, target_y - px(3.)));
+            head.line_to(point(arrow_base_x, target_y + px(3.)));
+            head.close();
+            let head = head.build().ok()?;
+            Some((shaft, head))
         };
 
         let foreground = state.editor_style.foreground;
@@ -1983,6 +2077,24 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             .gutter_decorations(span.start..span.end + 1)
         {
             let color = decoration.color().unwrap_or(foreground);
+            let after_line_numbers = decoration.is_after_line_numbers();
+            let Some(width) = (if after_line_numbers {
+                after_width
+            } else {
+                before_width
+            }) else {
+                continue;
+            };
+            let origin_x = if after_line_numbers {
+                origin_x + last_layout.line_number_width - width
+            } else {
+                origin_x
+            };
+            let lane_offset = if after_line_numbers {
+                px(decoration.lane() as f32 * GUTTER_LANE_SPACING)
+            } else {
+                px(0.)
+            };
             let rows = decoration_rows(&state.text, &state.display_map, decoration.range());
             if let Some(text) = decoration.label() {
                 let row = match &rows {
@@ -1995,19 +2107,50 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                         text: text.to_owned(),
                         color: decoration.label_color().unwrap_or(color),
                         y,
-                        right_edge: origin_x + width - px(2.),
+                        right_edge: origin_x + width - px(2.) - lane_offset,
                     });
                 }
             }
             let mut marks = SmallVec::<[PaintQuad; 2]>::new();
+            let mut paths = Vec::new();
             match rows {
                 DecorationRows::Lines {
                     rows,
                     folded_start: false,
-                } => marks.push(match decoration.shape() {
-                    GutterDecorationShape::Bar => bar(rows.clone(), color),
-                    GutterDecorationShape::Circle => circle(rows.start, color),
-                }),
+                } => match decoration.shape() {
+                    GutterDecorationShape::Bar => {
+                        marks.push(bar(origin_x, width, rows.clone(), color))
+                    }
+                    GutterDecorationShape::Circle => marks.push(circle(
+                        origin_x,
+                        width,
+                        lane_offset,
+                        after_line_numbers,
+                        rows.start,
+                        color,
+                    )),
+                    GutterDecorationShape::Line => marks.push(line(
+                        origin_x,
+                        width,
+                        lane_offset,
+                        after_line_numbers,
+                        rows.clone(),
+                        color,
+                    )),
+                    GutterDecorationShape::JumpArrow => {
+                        if let Some((shaft, head)) = jump_arrow(
+                            origin_x,
+                            width,
+                            lane_offset,
+                            after_line_numbers,
+                            rows.clone(),
+                            decoration.jump_arrow_source_at_top(),
+                        ) {
+                            paths.push((shaft, color));
+                            paths.push((head, color));
+                        }
+                    }
+                },
                 // The fold's row takes the folded color, the visible rest the
                 // decoration's own.
                 DecorationRows::Lines {
@@ -2017,12 +2160,52 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                     let folded = decoration.folded_color().unwrap_or(color);
                     match decoration.shape() {
                         GutterDecorationShape::Bar => {
-                            marks.push(bar(rows.start..rows.start + 1, folded));
+                            marks.push(bar(origin_x, width, rows.start..rows.start + 1, folded));
                             if rows.len() > 1 {
-                                marks.push(bar(rows.start + 1..rows.end, color));
+                                marks.push(bar(origin_x, width, rows.start + 1..rows.end, color));
                             }
                         }
-                        GutterDecorationShape::Circle => marks.push(circle(rows.start, folded)),
+                        GutterDecorationShape::Circle => marks.push(circle(
+                            origin_x,
+                            width,
+                            lane_offset,
+                            after_line_numbers,
+                            rows.start,
+                            folded,
+                        )),
+                        GutterDecorationShape::Line => {
+                            marks.push(line(
+                                origin_x,
+                                width,
+                                lane_offset,
+                                after_line_numbers,
+                                rows.start..rows.start + 1,
+                                folded,
+                            ));
+                            if rows.len() > 1 {
+                                marks.push(line(
+                                    origin_x,
+                                    width,
+                                    lane_offset,
+                                    after_line_numbers,
+                                    rows.start + 1..rows.end,
+                                    color,
+                                ));
+                            }
+                        }
+                        GutterDecorationShape::JumpArrow => {
+                            if let Some((shaft, head)) = jump_arrow(
+                                origin_x,
+                                width,
+                                lane_offset,
+                                after_line_numbers,
+                                rows.clone(),
+                                decoration.jump_arrow_source_at_top(),
+                            ) {
+                                paths.push((shaft, folded));
+                                paths.push((head, folded));
+                            }
+                        }
                     }
                 }
                 DecorationRows::Boundary(row) => match decoration.shape() {
@@ -2036,12 +2219,29 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                         )
                         .corner_radii(width.half()),
                     ),
-                    GutterDecorationShape::Circle => marks.push(circle(row, color)),
+                    GutterDecorationShape::Circle => marks.push(circle(
+                        origin_x,
+                        width,
+                        lane_offset,
+                        after_line_numbers,
+                        row,
+                        color,
+                    )),
+                    GutterDecorationShape::Line => marks.push(line(
+                        origin_x,
+                        width,
+                        lane_offset,
+                        after_line_numbers,
+                        row..row + 1,
+                        color,
+                    )),
+                    GutterDecorationShape::JumpArrow => {}
                 },
             }
             layout.marks.extend(marks.into_iter().filter(|mark| {
                 mark.bounds.bottom() >= viewport.top() && mark.bounds.top() <= viewport.bottom()
             }));
+            layout.paths.extend(paths);
         }
         layout
     }
@@ -3328,6 +3528,7 @@ pub(super) struct PrepaintState {
     range_decoration_fills: Vec<(Path, Hsla)>,
     range_decoration_frames: Vec<(Path, Hsla)>,
     gutter_decorations: Vec<PaintQuad>,
+    gutter_paths: Vec<(Path, Hsla)>,
     gutter_labels: Vec<(ShapedLine, Point<Pixels>)>,
     hover_definition_hitbox: Option<Hitbox>,
     indent_guides_path: Option<Path>,
@@ -3597,6 +3798,10 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
         // Wrapping and pointer mapping must share the gutter geometry used for painting.
         let (line_number_width, gutter_gap) =
             self.layout_line_numbers(&state, &text, &text_style, window);
+        let gutter_after_line_numbers_width = state
+            .extras
+            .gutter_decorations_after_line_numbers_width()
+            .unwrap_or(px(0.));
         let line_number_baseline_offset = if state.mode.line_number() {
             self.line_number_renderer
                 .resolve_line_number_baseline_offset(&text_style, window)
@@ -3604,6 +3809,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             px(0.)
         };
         let line_number_right_edge_offset = line_number_width
+            - gutter_after_line_numbers_width
             - gutter_gap
             - if state.mode.is_folding() {
                 FOLD_ICON_HITBOX_WIDTH
@@ -4139,6 +4345,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             })
             .collect();
         let gutter_decorations = gutter_decoration_layout.marks;
+        let gutter_paths = gutter_decoration_layout.paths;
         let hitbox = window.insert_hitbox(input_bounds, HitboxBehavior::Normal);
         self.request_reveal(
             input_bounds,
@@ -4239,6 +4446,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             range_decoration_fills,
             range_decoration_frames,
             gutter_decorations,
+            gutter_paths,
             gutter_labels,
             indent_guides_path,
             fold_icon_layout,
@@ -4588,6 +4796,9 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
 
         for mark in std::mem::take(&mut prepaint.gutter_decorations) {
             window.paint_quad(mark);
+        }
+        for (path, color) in &prepaint.gutter_paths {
+            window.paint_path(path.clone(), *color);
         }
         for (label, origin) in &prepaint.gutter_labels {
             _ = label.paint(*origin, line_height, TextAlign::Left, None, window, cx);
@@ -6634,6 +6845,15 @@ mod tests {
                 without + px(3.) + GUTTER_DECORATION_GAP,
                 "an empty collection still reserves the strip"
             );
+            editor.update(cx, |state, cx| {
+                state.set_gutter_decorations_after_line_numbers_width(px(20.), cx);
+            });
+            window.draw(cx).clear(cx);
+            assert_eq!(
+                gutter_width(cx),
+                without + px(3.) + GUTTER_DECORATION_GAP + px(20.) - LINE_NUMBER_RIGHT_MARGIN,
+                "the jump strip uses the former line-number right margin"
+            );
 
             let two = text.find("two").unwrap();
             let four = text.find("four").unwrap();
@@ -6709,6 +6929,45 @@ mod tests {
             collection.dispose(cx);
             window.draw(cx).clear(cx);
             assert_eq!(gutter_width(cx), without, "no collection, no strip");
+        });
+    }
+
+    #[gpui::test]
+    fn jump_arrows_render_a_curved_shaft_and_filled_head_after_line_numbers(
+        cx: &mut TestAppContext,
+    ) {
+        let text = "source\nmiddle\ntarget";
+        let (editor, window) = decoration_editor(cx, text, false);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, cx| {
+            editor.update(cx, |state, cx| {
+                state.set_gutter_decorations_after_line_numbers_width(px(20.), cx);
+                state.create_gutter_decorations_collection(
+                    vec![
+                        GutterDecoration::new(0..text.len())
+                            .with_shape(GutterDecorationShape::JumpArrow)
+                            .after_line_numbers()
+                            .with_jump_arrow_source_at_top(true),
+                    ],
+                    cx,
+                );
+            });
+            window.draw(cx).clear(cx);
+
+            let state = editor.read(cx);
+            let layout = state.last_layout.as_ref().unwrap();
+            let bounds = state.input_bounds;
+            let decorations = TextElement::new(editor.clone()).layout_gutter_decorations(
+                bounds.origin.x,
+                &bounds,
+                &bounds,
+                layout,
+                None,
+                cx,
+            );
+            assert!(decorations.marks.is_empty());
+            assert_eq!(decorations.paths.len(), 2, "one shaft and one filled head");
+            assert!(decorations.labels.is_empty());
         });
     }
 

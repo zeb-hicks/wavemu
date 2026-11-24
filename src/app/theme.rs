@@ -123,6 +123,14 @@ pub(crate) fn install(cx: &mut App) {
     });
 }
 
+pub(super) fn jump_conditional_color() -> Hsla {
+    rgb(0x60a5fa).into()
+}
+
+pub(super) fn jump_unconditional_color(cx: &App) -> Hsla {
+    Theme::global(cx).warning_foreground
+}
+
 #[cfg(test)]
 mod tests {
     use gpui_kit::base::input::HighlightStyleResolver;

@@ -382,6 +382,12 @@ impl crate::input::InputExtras for super::EditorExtras {
             .then_some(self.gutter_decorations_width)
     }
 
+    fn gutter_decorations_after_line_numbers_width(&self) -> Option<gpui::Pixels> {
+        (self.gutter_decorations.has_collections()
+            && self.gutter_decorations_after_line_numbers_width > gpui::px(0.))
+        .then_some(self.gutter_decorations_after_line_numbers_width)
+    }
+
     fn gutter_decorations(&self, range: std::ops::Range<usize>) -> Vec<&super::GutterDecoration> {
         self.gutter_decorations.intersecting(&[range])
     }

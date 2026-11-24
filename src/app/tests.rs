@@ -1,4 +1,5 @@
 use super::*;
+use gpui_kit::base::input::Position;
 use waveasm::assemble;
 
 #[test]
@@ -110,6 +111,14 @@ fn tick_rate_must_be_within_supported_bounds() {
 }
 
 #[test]
+fn jump_gutter_reserves_four_lanes_before_expanding() {
+    let minimum_width = f32::from(jump_gutter_width(0));
+
+    assert_eq!(f32::from(jump_gutter_width(4)), minimum_width);
+    assert!(f32::from(jump_gutter_width(5)) > minimum_width);
+}
+
+#[test]
 fn breakpoint_ranges_map_to_instruction_addresses() {
     let source = ".code\nnop\n; no instruction\nhalt\n";
     let program = assemble(source).unwrap();
@@ -148,6 +157,42 @@ fn execution_address_resolves_to_the_instruction_source_line() {
         Some(3)
     );
     assert_eq!(source_line_range(source, 2), Some(13..17));
+}
+
+#[test]
+fn labelled_jumps_resolve_conditional_and_unconditional_endpoints() {
+    let source = ".memory\n0001\n.code\n:start\nnop\nje r0, :done\njump :done\njne r1, :start\n:done\nhalt\n:later\nnop\njmp :finish\n:finish\nhalt\n";
+    let program = assemble(source).unwrap();
+
+    assert_eq!(
+        source_map::labelled_jumps(source, &program.source_map),
+        [
+            source_map::LabelledJump {
+                source_line: 5,
+                target_line: 8,
+                conditional: true,
+                lane: 1,
+            },
+            source_map::LabelledJump {
+                source_line: 6,
+                target_line: 8,
+                conditional: false,
+                lane: 2,
+            },
+            source_map::LabelledJump {
+                source_line: 7,
+                target_line: 3,
+                conditional: true,
+                lane: 0,
+            },
+            source_map::LabelledJump {
+                source_line: 12,
+                target_line: 13,
+                conditional: false,
+                lane: 0,
+            },
+        ]
+    );
 }
 
 #[test]

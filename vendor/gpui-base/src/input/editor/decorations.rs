@@ -76,9 +76,13 @@ pub enum GutterDecorationShape {
     Bar,
     /// A dot centered on the marked line.
     Circle,
+    /// A narrow vertical line centered in the gutter, useful for connecting lines.
+    Line,
+    /// A rounded, routed arrow connecting the first and last marked lines.
+    JumpArrow,
 }
 
-/// A mark that the editor draws in a strip of the gutter, before the line numbers.
+/// A mark that the editor draws in a gutter strip before or after the line numbers.
 ///
 /// A non-empty range marks every line it touches. This matches Monaco's
 /// [`linesDecorationsClassName`](https://microsoft.github.io/monaco-editor/typedoc/interfaces/editor_editor_api.editor.IModelDecorationOptions.html#linesDecorationsClassName)
@@ -97,6 +101,9 @@ pub struct GutterDecoration {
     shape: GutterDecorationShape,
     label: Option<String>,
     label_color: Option<Hsla>,
+    after_line_numbers: bool,
+    lane: usize,
+    jump_arrow_source_at_top: bool,
 }
 
 impl GutterDecoration {
@@ -109,6 +116,9 @@ impl GutterDecoration {
             shape: GutterDecorationShape::Bar,
             label: None,
             label_color: None,
+            after_line_numbers: false,
+            lane: 0,
+            jump_arrow_source_at_top: false,
         }
     }
 
@@ -166,6 +176,39 @@ impl GutterDecoration {
         self.label = Some(label.into());
         self.label_color = Some(color);
         self
+    }
+
+    /// Draw the mark in the gutter after the line numbers.
+    pub fn after_line_numbers(mut self) -> Self {
+        self.after_line_numbers = true;
+        self
+    }
+
+    /// Position the mark in a horizontal gutter lane. Lane zero is nearest the text.
+    pub fn with_lane(mut self, lane: usize) -> Self {
+        self.lane = lane;
+        self
+    }
+
+    /// Whether this mark is after the line numbers.
+    pub fn is_after_line_numbers(&self) -> bool {
+        self.after_line_numbers
+    }
+
+    /// The horizontal gutter lane used by this mark.
+    pub fn lane(&self) -> usize {
+        self.lane
+    }
+
+    /// Set whether a jump arrow starts at the top or bottom of its marked range.
+    pub fn with_jump_arrow_source_at_top(mut self, source_at_top: bool) -> Self {
+        self.jump_arrow_source_at_top = source_at_top;
+        self
+    }
+
+    /// Whether a jump arrow starts at the top of its marked range.
+    pub fn jump_arrow_source_at_top(&self) -> bool {
+        self.jump_arrow_source_at_top
     }
 }
 
@@ -1081,10 +1124,22 @@ impl InputBaseState<EditorMode> {
         self
     }
 
-    /// Set the width of the strip that gutter decorations draw in.
+    /// Set the width of the strip before the line numbers.
     pub fn set_gutter_decorations_width(&mut self, width: Pixels, cx: &mut Context<Self>) {
         if self.extras.gutter_decorations_width != width {
             self.extras.gutter_decorations_width = width;
+            cx.notify();
+        }
+    }
+
+    /// Set the width of the strip for gutter decorations after line numbers.
+    pub fn set_gutter_decorations_after_line_numbers_width(
+        &mut self,
+        width: Pixels,
+        cx: &mut Context<Self>,
+    ) {
+        if self.extras.gutter_decorations_after_line_numbers_width != width {
+            self.extras.gutter_decorations_after_line_numbers_width = width;
             cx.notify();
         }
     }
