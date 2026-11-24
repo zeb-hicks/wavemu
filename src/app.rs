@@ -1,5 +1,6 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, hash_map::RandomState},
+    hash::{BuildHasher, Hash, Hasher},
     path::{Path, PathBuf},
     rc::Rc,
     time::Duration,
@@ -14,7 +15,7 @@ use gpui_kit::component::Theme;
 use gpui_kit::component::input::{EditorState, InputState};
 use gpui_kit::{App, Context, Entity, PathPromptOptions, Subscription, Window, prelude::*, px};
 use meivm2::{SimulationVM, VMAccessPriv};
-use waveasm::{AssembledProgram, AssemblyDiagnostic, assemble_with_diagnostics};
+use waveasm::{AssembledProgram, AssemblyDiagnostic, assemble, assemble_with_diagnostics};
 
 mod diagnostics;
 mod source_map;
@@ -25,7 +26,8 @@ mod ui;
 use diagnostics::{compiler_diagnostics, compiler_error_underlines, compiler_range_highlights};
 use source_map::{breakpoint_addresses_for_ranges, source_line_for_address, source_line_range};
 
-const SAMPLE: &str = include_str!("app/sample.w2s");
+const SAMPLE: &str = include_str!("../examples/sample.w2s");
+const BOIDS_SAMPLE: &str = include_str!("../examples/boids.w2s");
 const USER_ID: u64 = 0;
 const CODE_START: u16 = 0x0040;
 const DEFAULT_TICK_RATE: u32 = 10_000;
@@ -38,11 +40,7 @@ const OVERLAY_SPRING_DAMPING: f32 = 64.;
 const MAX_OVERLAY_SPRING_ACCELERATION: f32 = 8192.;
 const MAX_OVERLAY_SPRING_STEP: f32 = 0.15;
 const MAX_OVERLAY_SPRING_SUBSTEP: f32 = 1. / 120.;
-const RANDOM_USER_COUNT: u64 = 16;
-const RANDOM_USER_COLORS: [u32; 16] = [
-    0xff6b6b, 0xffa94d, 0xffd43b, 0xa9e34b, 0x69db7c, 0x38d9a9, 0x3bc9db, 0x4dabf7, 0x748ffc,
-    0x9775fa, 0xda77f2, 0xf783ac, 0xff8787, 0x66d9e8, 0x94d82d, 0xfcc419,
-];
+const RANDOM_USER_COUNT: u64 = 64;
 const RUN_UPDATE_INTERVAL: Duration = Duration::from_millis(16);
 const AUTO_COMPILE_DEBOUNCE: Duration = Duration::from_millis(500);
 const JUMP_LANE_SPACING: f32 = 8.;
@@ -573,18 +571,7 @@ impl WaveApp {
         self.cancel_run();
         self.release_overlay_grab();
         self.executing_instruction = None;
-        self.vm.user_reset(USER_ID);
-        for (address, word) in program.memory.iter().copied().enumerate() {
-            self.vm
-                .make_user(USER_ID)
-                .write_priv(0, address as u16, word);
-        }
-        for (offset, word) in program.code.iter().copied().enumerate() {
-            self.vm
-                .make_user(USER_ID)
-                .write_priv(0, CODE_START + offset as u16, word);
-        }
-        self.vm.user_restart(USER_ID);
+        load_program_into_user(&mut self.vm, USER_ID, program);
         self.loaded_source = Some(source.to_owned());
         self.run_state = VmRunState::Halted;
     }
@@ -910,12 +897,35 @@ impl WaveApp {
 }
 
 fn populate_preview_users(vm: &mut SimulationVM) {
-    for (user_id, color) in (1..=RANDOM_USER_COUNT).zip(RANDOM_USER_COLORS) {
+    let program = assemble(BOIDS_SAMPLE).expect("the bundled boids example must assemble");
+    let random_state = RandomState::new();
+    for user_id in 1..=RANDOM_USER_COUNT {
+        let color = random_user_color(&random_state, user_id);
         let user = vm.make_user(user_id);
         user.user_color = color;
         user.user_color_loaded = true;
         user.ship.set_color(color);
+        load_program_into_user(vm, user_id, &program);
+        vm.user_run(user_id);
     }
+}
+
+fn random_user_color(random_state: &RandomState, user_id: u64) -> u32 {
+    let mut hasher = random_state.build_hasher();
+    user_id.hash(&mut hasher);
+    (hasher.finish() & 0x00ff_ffff) as u32
+}
+
+fn load_program_into_user(vm: &mut SimulationVM, user_id: u64, program: &AssembledProgram) {
+    vm.user_reset(user_id);
+    for (address, word) in program.memory.iter().copied().enumerate() {
+        vm.make_user(user_id).write_priv(0, address as u16, word);
+    }
+    for (offset, word) in program.code.iter().copied().enumerate() {
+        vm.make_user(user_id)
+            .write_priv(0, CODE_START + offset as u16, word);
+    }
+    vm.user_restart(user_id);
 }
 
 fn move_grabbed_ship(

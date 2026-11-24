@@ -576,7 +576,7 @@ RSSH = (R/W) select scan heading, 0x0000 - 0x7fff (select scan heading), 0xffff 
 RHLS = (R  ) heading of last scan
 RNSR = (R  ) number of signatures returned
 RSDT = (R  ) distance to signature - unsigned 16b pixels
-RSID = (R  ) signature ID
+RSID = (R  ) signature ID; ship IDs are [0x0001, EID-low, EID-high]
 
 //     Radar0 (default mapping)
 R+0x00 (0x3a0) [ MSTS, MMID, 0   , 0    ]
@@ -595,6 +595,7 @@ NAS* = (R  ) current absolute screen X,Y pixel position
 NTS* = (R/W) NAV Target absolute screen pixel X,Y
 NTGT = (R/W) Target Selector (0 - Fixed point; 1 - Beacon; 2 - Nearest Signature; N - Signature)
 NTGI = (R/W) Target ID (3 words)
+Ship signature IDs use [0x0001, EID-low, EID-high] in NTGI, matching Radar RSID.
 NRD* = (R  ) NAV Target relative distance X,Y
 NRV* = (R  ) NAV Target relative velocity X,Y
 NAHT = (R  ) NAV Target absolute heading towards

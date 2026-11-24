@@ -3,16 +3,26 @@ use gpui_kit::base::input::Position;
 use waveasm::assemble;
 
 #[test]
-fn preview_users_spawn_with_randomized_ship_motion() {
+fn preview_users_load_and_run_the_boid_program() {
     let mut vm = SimulationVM::new();
     populate_preview_users(&mut vm);
+    let program = assemble(include_str!("../../examples/boids.w2s")).unwrap();
 
     for user_id in 1..=RANDOM_USER_COUNT {
         let user = vm
             .find_user(user_id)
             .expect("every preview user should be initialized");
-        assert!(!user.proc.is_running);
-        assert!(user.ship.phy.vel.length() > 0.);
+        assert!(user.proc.is_running);
+        assert_eq!(user.proc.ins_ptr.x, CODE_START);
+        assert!(user.user_color <= 0x00ff_ffff);
+        assert!(user.user_color_loaded);
+        for (offset, word) in program.code.iter().copied().enumerate() {
+            assert_eq!(
+                user.read_priv(0, CODE_START + offset as u16),
+                word,
+                "preview user {user_id} has different code at offset {offset}"
+            );
+        }
     }
     assert!(vm.find_user(USER_ID).is_none());
 }
@@ -171,6 +181,77 @@ fn compiler_error_spans_map_to_utf16_editor_positions() {
 fn assembles_upstream_labels() {
     let program = assemble(".code\n:start\nnop\njmp :start\n").unwrap();
     assert!(!program.code.is_empty());
+}
+
+#[test]
+fn boid_example_assembles_within_code_region() {
+    let program = assemble(include_str!("../../examples/boids.w2s")).unwrap();
+    assert!(!program.code.is_empty());
+    assert!(program.code.len() <= (0x0100 - CODE_START) as usize);
+}
+
+#[test]
+fn boid_example_queries_signatures_and_uses_forward_engine_only() {
+    let program = assemble(include_str!("../../examples/boids.w2s")).unwrap();
+    let mut vm = SimulationVM::new();
+    vm.user_reset(USER_ID);
+    for (offset, word) in program.code.into_iter().enumerate() {
+        vm.make_user(USER_ID)
+            .write_priv(0, CODE_START + offset as u16, word);
+    }
+    vm.user_restart(USER_ID);
+
+    {
+        let own = vm.make_user(USER_ID);
+        own.eid = 1;
+        own.ship.phy.pos = meivm2::vectormath::Point2::new(100.0, 100.0);
+        own.ship.phy.vel = meivm2::vectormath::Point2::default();
+        own.ship.phy.heading = 0.0;
+        own.ship.phy.spin = 0.0;
+    }
+    {
+        let contact = vm.make_user(1);
+        contact.eid = 0x0012_3456;
+        contact.ship.phy.pos = meivm2::vectormath::Point2::new(200.0, 100.0);
+        contact.ship.phy.vel = meivm2::vectormath::Point2::default();
+        contact.ship.phy.heading = 0.0;
+        contact.ship.phy.spin = 0.0;
+    }
+
+    vm.user_run(USER_ID);
+    for _ in 0..2000 {
+        vm.tick(1);
+        if vm.find_user(USER_ID).unwrap().ship.flight.req_heading != 0 {
+            break;
+        }
+    }
+
+    let own = vm.find_user(USER_ID).unwrap();
+    assert_ne!(own.ship.flight.req_heading, 0);
+    let turn_delta = own
+        .ship
+        .flight
+        .req_heading
+        .wrapping_sub(own.ship.flight.current_compass)
+        & 0x7fff;
+    assert!(turn_delta > 0 && turn_delta <= 0x0100);
+
+    let mut saw_signature_target = false;
+    for _ in 0..2000 {
+        vm.tick(1);
+        let own = vm.find_user(USER_ID).unwrap();
+        saw_signature_target |= own.ship.nav.target_select == 3
+            && own.ship.nav.target_id_1 == 1
+            && own.ship.nav.target_id_2 == 0x3456
+            && own.ship.nav.target_id_3 == 0x0012;
+    }
+
+    let own = vm.find_user(USER_ID).unwrap();
+    assert_eq!(own.ship.flight.engine, 0x0032);
+    assert_eq!(own.ship.flight.req_vel_x, 0);
+    assert!(own.ship.flight.req_vel_y >= 0x0300);
+    assert!(own.ship.phy.vel.length() > 0.);
+    assert!(saw_signature_target);
 }
 
 #[test]

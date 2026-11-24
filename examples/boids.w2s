@@ -1,0 +1,126 @@
+.code
+; Simple flocking heuristic: point away from the nearest ship when close,
+; otherwise point toward the farthest of the six radar contacts.
+; NAV signatures are [1, EID-low, EID-high].
+
+:MAIN
+set r0, $03a8 ; Radar contact 0
+set r1, $03cc ; NAV target selector and signature ID
+set r4, $0018 ; Six contacts, four words per radar entry
+set r5, $ffff ; No nearest-contact escape heading yet
+zero r6
+
+:SCAN
+mov r2, [r0.x]
+set r3, $0003
+mov r2.x, r3.x
+mov [r1.x], r2
+swizzle r2.yyyy
+zero r3
+sub.w r3, r3, r2
+jne r3, :CONTACT
+jmp :NEXT
+
+:CONTACT
+slp 1 ; Let NAV update this target before reading its headings
+
+set r3, $03da ; NAV heading away
+mov r2.x, [r3.x]
+set r3, $ffff
+eq.w r3, r5, r3
+jne r3, :SAVE_ESCAPE
+jmp :KEEP_ESCAPE
+:SAVE_ESCAPE
+mov r5.x, r2.x
+:KEEP_ESCAPE
+
+set r3, $03d8 ; NAV heading toward
+mov r2.x, [r3.x]
+mov r6.x, r2.x ; Radar is distance ordered; last valid contact is farthest
+set r3, $03d5 ; Relative forward velocity
+mov r2.x, [r3.x]
+swizzle r2.xxyy
+mov r6.y, r2.y ; Match the farthest contact's forward speed
+
+:NEXT
+set r3, $0004
+add.w r0, r0, r3
+sub.w r4, r4, r3
+zero r3
+ne.w r3, r4, r3
+jne r3, :SCAN
+
+set r3, $ffff
+eq.w r3, r5, r3
+jne r3, :NO_CONTACT
+set r3, $03a8 ; Nearest contact distance
+mov r4.x, [r3.x]
+set r3, $0032 ; Separation radius: 50 pixels
+lt.w r3, r4, r3
+jne r3, :SEPARATE
+wmove r4, r6.x
+jmp :SET_HEADING
+
+:SEPARATE
+mov r4.x, r5.x
+jmp :SET_HEADING
+
+:NO_CONTACT
+set r3, $0390 ; Keep the current heading when radar is empty
+mov r4.x, [r3.x]
+
+:SET_HEADING
+set r3, $0390 ; Current absolute heading
+mov r5.x, [r3.x]
+mov r2.x, r4.x
+sub.w r2, r2, r5
+set r3, $7fff
+and r2, r3
+set r3, $4000
+lt.w r3, r2, r3
+jne r3, :SHORT_TURN
+set r3, $8000
+sub.w r2, r2, r3
+
+:SHORT_TURN
+set r3, $0100 ; Limit each commanded turn to about 2.8 degrees
+gt.w r3, r2, r3
+jne r3, :TURN_POSITIVE
+set r3, $ff00
+lt.w r3, r2, r3
+jne r3, :TURN_NEGATIVE
+jmp :TURN_CLAMPED
+
+:TURN_POSITIVE
+set r2, $0100
+jmp :TURN_CLAMPED
+
+:TURN_NEGATIVE
+set r2, $ff00
+
+:TURN_CLAMPED
+add.w r2, r2, r5
+set r3, $7fff
+and r2, r3
+set r3, $038c
+mov [r3.x], r2.x
+set r3, $0384
+zero r2
+mov [r3.x], r2.x ; Never request lateral thrust
+set r2, $0300 ; Cruise forwards at 3 units per second
+wadd r2, r6.y ; Align with the farthest contact's forward velocity
+set r3, $0300 ; Keep the cruise target from dropping below forward speed
+lt.w r3, r2, r3
+jne r3, :MIN_FORWARD_SPEED
+jmp :WRITE_FORWARD_SPEED
+
+:MIN_FORWARD_SPEED
+set r2, $0300
+
+:WRITE_FORWARD_SPEED
+set r3, $0385
+mov [r3.x], r2.x
+set r3, $0394
+set r2, $0032 ; Absolute gyro plus the forward engine; no lateral thrusters
+mov [r3.x], r2.x
+jmp :MAIN
