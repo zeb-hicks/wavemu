@@ -120,6 +120,10 @@ pub(crate) struct WaveApp {
     overlay_grab: Option<ActiveOverlayGrab>,
     overlay_spring_generation: u64,
     hovered_ship: Option<u64>,
+    show_velocity_vector: bool,
+    show_heading_visualization: bool,
+    show_thrust_vectors: bool,
+    show_radar_contacts: bool,
     status: String,
 }
 
@@ -233,6 +237,10 @@ impl WaveApp {
             overlay_grab: None,
             overlay_spring_generation: 0,
             hovered_ship: None,
+            show_velocity_vector: true,
+            show_heading_visualization: true,
+            show_thrust_vectors: true,
+            show_radar_contacts: true,
             status: "Edit the sample, then assemble and load it.".to_owned(),
         };
         populate_preview_users(&mut app.vm);

@@ -335,7 +335,7 @@ fn canvas_scale(canvas_width: f32) -> f32 {
     canvas_width / VISIBLE_SPACE_WIDTH
 }
 
-fn rgb565_overlay_color(value: u16) -> gpui_kit::Hsla {
+pub(super) fn rgb565_overlay_color(value: u16) -> gpui_kit::Hsla {
     let red = u32::from((value >> 11) & 0x1f) * 255 / 32;
     let green = u32::from((value >> 5) & 0x3f) * 255 / 64;
     let blue = u32::from(value & 0x1f) * 255 / 32;

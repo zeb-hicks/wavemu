@@ -124,7 +124,7 @@ fn workspace(app: &mut WaveApp, palette: &Palette, cx: &mut Context<WaveApp>) ->
         .flex_1()
         .gap_4()
         .child(editor_column(app, palette, cx))
-        .child(debugger::render(app, palette))
+        .child(debugger::render(app, palette, cx))
 }
 
 fn editor_column(app: &mut WaveApp, palette: &Palette, cx: &mut Context<WaveApp>) -> Div {

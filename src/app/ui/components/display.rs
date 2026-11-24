@@ -26,13 +26,6 @@ pub(in crate::app::ui) fn label(text: &str, emphasized: bool, palette: &Palette)
     }
 }
 
-pub(in crate::app::ui) fn mono_label(text: &str) -> Div {
-    div()
-        .text_size(px(11.))
-        .font_family("monospace")
-        .child(text.to_owned())
-}
-
 fn rgb565_color(value: u16) -> Hsla {
     let red = u32::from((value >> 11) & 0x1f);
     let green = u32::from((value >> 5) & 0x3f);
