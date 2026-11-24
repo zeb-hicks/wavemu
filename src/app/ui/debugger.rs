@@ -10,7 +10,7 @@ pub(super) fn render(app: &mut WaveApp, palette: &Palette) -> impl IntoElement {
     let (pc, current_word) = if let Some(user) = app.vm.find_user(crate::app::USER_ID) {
         let proc = &user.proc;
         let pc = proc.ins_ptr.x;
-        (pc, proc.read_priv(pc))
+        (pc, user.read_priv(0, pc))
     } else {
         (CODE_START, 0)
     };
@@ -67,17 +67,17 @@ fn ship_panel(app: &mut WaveApp, palette: &Palette) -> Div {
         return panel("SHIP", palette).child(label("No ship state yet", false, palette));
     };
 
-    let ship = &user.context.ship;
+    let ship = &user.ship;
     let flight = &ship.flight;
     let nav = &ship.nav;
-    let heading = (ship.heading * 360.0).rem_euclid(360.0);
+    let heading = (ship.phy.heading * 360.0).rem_euclid(360.0);
     let engine = flight.engine;
 
     panel("SHIP", palette)
         .child(label("PHYSICS", true, palette))
         .child(mono_label(&format!(
             "POS  X {:8.2}  Y {:8.2}  HDG {heading:6.2} deg",
-            ship.x, ship.y
+            ship.phy.pos.x, ship.phy.pos.y
         )))
         .child(label("FLIGHT CONTROL  0x4000", true, palette))
         .child(mono_label(&format!(

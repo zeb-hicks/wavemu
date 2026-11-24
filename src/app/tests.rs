@@ -71,8 +71,7 @@ fn assembled_code_runs_in_meivm2() {
     vm.user_reset(USER_ID);
     for (offset, word) in program.code.into_iter().enumerate() {
         vm.make_user(USER_ID)
-            .proc
-            .write_priv(CODE_START + offset as u16, word);
+            .write_priv(0, CODE_START + offset as u16, word);
     }
     vm.user_restart(USER_ID);
     vm.user_run(USER_ID);
@@ -89,12 +88,11 @@ fn upstream_memory_section_loads_into_the_vm() {
     let mut vm = SimulationVM::new();
     vm.user_reset(USER_ID);
     for (address, word) in program.memory.into_iter().enumerate() {
-        vm.make_user(USER_ID).proc.write_priv(address as u16, word);
+        vm.make_user(USER_ID).write_priv(0, address as u16, word);
     }
     for (offset, word) in program.code.into_iter().enumerate() {
         vm.make_user(USER_ID)
-            .proc
-            .write_priv(CODE_START + offset as u16, word);
+            .write_priv(0, CODE_START + offset as u16, word);
     }
     vm.user_restart(USER_ID);
     vm.user_run(USER_ID);
@@ -159,8 +157,7 @@ fn vm_breakpoints_stop_before_an_instruction_and_resume_once() {
     vm.user_reset(USER_ID);
     for (offset, word) in program.code.into_iter().enumerate() {
         vm.make_user(USER_ID)
-            .proc
-            .write_priv(CODE_START + offset as u16, word);
+            .write_priv(0, CODE_START + offset as u16, word);
     }
     vm.user_restart(USER_ID);
     sync_vm_breakpoints(&mut vm, &addresses);
@@ -239,8 +236,7 @@ fn execution_tracking_keeps_the_instruction_during_delay_ticks() {
     vm.user_reset(USER_ID);
     for (offset, word) in program.code.iter().copied().enumerate() {
         vm.make_user(USER_ID)
-            .proc
-            .write_priv(CODE_START + offset as u16, word);
+            .write_priv(0, CODE_START + offset as u16, word);
     }
     vm.user_restart(USER_ID);
     vm.user_run(USER_ID);

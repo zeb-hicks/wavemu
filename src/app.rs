@@ -362,14 +362,12 @@ impl WaveApp {
         for (address, word) in program.memory.iter().copied().enumerate() {
             self.vm
                 .make_user(USER_ID)
-                .proc
-                .write_priv(address as u16, word);
+                .write_priv(0, address as u16, word);
         }
         for (offset, word) in program.code.iter().copied().enumerate() {
             self.vm
                 .make_user(USER_ID)
-                .proc
-                .write_priv(CODE_START + offset as u16, word);
+                .write_priv(0, CODE_START + offset as u16, word);
         }
         self.vm.user_restart(USER_ID);
         self.loaded_source = Some(source.to_owned());
