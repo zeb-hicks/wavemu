@@ -11,9 +11,9 @@ use gpui::{
 use gpui::{
     HighlightStyle, Hitbox, HitboxBehavior, Hsla, InteractiveElement, IntoElement, LayoutId,
     LongPressEvent, MouseButton, MouseMoveEvent, MouseUpEvent, PaintQuad, ParentElement as _, Path,
-    Pixels, Point, Position, ShapedLine, SharedString, Size, Style, Styled as _, TextAlign,
-    TextRun, TextStyle, TouchDragEvent, TouchPhase, UnderlineStyle, Window, fill, point, px,
-    relative, size,
+    Pixels, Point, Position, ShapedLine, SharedString, Size, StatefulInteractiveElement as _,
+    Style, Styled as _, TextAlign, TextRun, TextStyle, TouchDragEvent, TouchPhase, UnderlineStyle,
+    Window, fill, point, px, relative, size,
 };
 use ropey::Rope;
 use smallvec::SmallVec;
@@ -2087,6 +2087,16 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
 
         let foreground = state.editor_style.foreground;
         let mut layout = GutterDecorationLayout::default();
+        if let Some(row) = state
+            .hovered_gutter_line
+            .and_then(|line| state.display_map.buffer_line_to_display_row_range(line))
+            .and_then(|rows| rows.start.checked_sub(last_layout.anchor_display_row))
+        {
+            layout.line_number_pills.push(LineNumberPill {
+                row,
+                color: foreground.opacity(0.12),
+            });
+        }
         for decoration in state
             .extras
             // One past the end, so a boundary below the last visible line is found.
@@ -2362,11 +2372,24 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         {
             for (buffer_line, line_range, offset_y, line_height) in lines {
                 let click_state = self.state.clone();
+                let hover_state = self.state.clone();
                 let mut click = gpui::div()
                     .id(("gutter-breakpoint", buffer_line))
                     .w(width)
                     .h(line_height)
                     .cursor_pointer()
+                    .on_hover(move |hovered, _, cx| {
+                        let hovered = *hovered;
+                        hover_state.update(cx, |state, cx| {
+                            if hovered {
+                                state.hovered_gutter_line = Some(buffer_line);
+                                cx.notify();
+                            } else if state.hovered_gutter_line == Some(buffer_line) {
+                                state.hovered_gutter_line = None;
+                                cx.notify();
+                            }
+                        });
+                    })
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         window.prevent_default();
                         cx.stop_propagation();
@@ -4908,7 +4931,10 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
                         size(content_width + horizontal_padding * 2., indicator_height),
                     );
                     let mut arrow = gpui::PathBuilder::fill();
-                    arrow.move_to(point(indicator_bounds.left() - px(6.), indicator_bounds.top()));
+                    arrow.move_to(point(
+                        indicator_bounds.left() - px(6.),
+                        indicator_bounds.top(),
+                    ));
                     arrow.line_to(point(
                         indicator_bounds.right() - px(1.),
                         indicator_bounds.top(),
@@ -4921,8 +4947,14 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
                         indicator_bounds.right() - px(1.),
                         indicator_bounds.bottom(),
                     ));
-                    arrow.line_to(point(indicator_bounds.left() - px(6.), indicator_bounds.bottom()));
-                    arrow.line_to(point(indicator_bounds.left() + px(2.), indicator_bounds.center().y));
+                    arrow.line_to(point(
+                        indicator_bounds.left() - px(6.),
+                        indicator_bounds.bottom(),
+                    ));
+                    arrow.line_to(point(
+                        indicator_bounds.left() + px(2.),
+                        indicator_bounds.center().y,
+                    ));
                     arrow.close();
                     if let Some(arrow) = arrow.build().ok() {
                         window.paint_path(arrow, indicator.color);
@@ -5958,8 +5990,6 @@ mod tests {
 
     /// A textarea 100 px down a taller bouncing scroll area.
     struct NestedTextarea(Entity<crate::input::TextareaState>, gpui::ScrollHandle);
-    use gpui::StatefulInteractiveElement as _;
-
     impl Render for NestedTextarea {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             crate::ScrollBounce::new(
@@ -7146,6 +7176,69 @@ mod tests {
                     .iter()
                     .any(|quad| { quad.corner_radii.top_left == quad.bounds.size.height.half() })
             );
+        });
+    }
+
+    #[gpui::test]
+    fn hovering_gutter_line_shows_and_clears_a_faint_number_pill(cx: &mut TestAppContext) {
+        let (editor, window) = decoration_editor(cx, "one\ntwo", false);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let hover_position = cx.update(|window, cx| {
+            editor.update(cx, |state, cx| {
+                state.create_gutter_decorations_collection(Vec::new(), cx);
+            });
+            window.draw(cx).clear(cx);
+            let (bounds, line_height, line_number_width) = {
+                let state = editor.read(cx);
+                let layout = state.last_layout.as_ref().unwrap();
+                (
+                    state.input_bounds,
+                    layout.line_height,
+                    layout.line_number_width,
+                )
+            };
+            (
+                point(
+                    bounds.origin.x + line_number_width.half(),
+                    bounds.origin.y + line_height * 1.5,
+                ),
+                line_number_width,
+            )
+        });
+        let (hover_position, line_number_width) = hover_position;
+        cx.simulate_mouse_move(hover_position, None, gpui::Modifiers::default());
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+
+            assert_eq!(editor.read(cx).hovered_gutter_line, Some(1));
+            let state = editor.read(cx);
+            let layout = state.last_layout.as_ref().unwrap();
+            let gutter = TextElement::new(editor.clone()).layout_gutter_decorations(
+                state.input_bounds.origin.x,
+                &state.input_bounds,
+                &state.input_bounds,
+                layout,
+                None,
+                cx,
+            );
+            assert_eq!(gutter.line_number_pills.len(), 1);
+            assert_eq!(gutter.line_number_pills[0].row, 1);
+            assert_eq!(
+                gutter.line_number_pills[0].color,
+                state.editor_style.foreground.opacity(0.12)
+            );
+        });
+        cx.simulate_mouse_move(
+            point(
+                hover_position.x - line_number_width - px(1.),
+                hover_position.y,
+            ),
+            None,
+            gpui::Modifiers::default(),
+        );
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(editor.read(cx).hovered_gutter_line, None);
         });
     }
 

@@ -455,6 +455,8 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(super) document_revision: u64,
     pub(super) token_presentation: super::InlineTokenPresentation,
     pub(super) token_layout_cache: Option<Box<super::token_presentation::TokenLayoutCache>>,
+    /// The buffer line currently hovered in the clickable gutter.
+    pub(super) hovered_gutter_line: Option<usize>,
     /// Real per-frame bounds of the placed token elements, keyed by token
     /// start offset; used for hover payloads and stale-hover reconciliation.
     pub(super) token_bounds: std::collections::HashMap<usize, Bounds<Pixels>>,
@@ -1014,6 +1016,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             document_revision: 0,
             token_presentation: Default::default(),
             token_bounds: Default::default(),
+            hovered_gutter_line: None,
             hovered_token: None,
             pending_token_hover_exits: Vec::new(),
             token_layout_cache: None,
