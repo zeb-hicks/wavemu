@@ -1,6 +1,10 @@
+mod tick_rate;
+
 use gpui_kit::{Div, Hsla, div, prelude::*, px, rgb};
 
 use crate::app::{VmRunState, theme::Palette};
+
+pub(super) use tick_rate::tick_rate_control;
 
 pub(super) fn panel(title: &'static str, palette: &Palette) -> Div {
     div()

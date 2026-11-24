@@ -3,12 +3,12 @@ mod debugger;
 
 use super::WaveApp;
 use super::theme::Palette;
-use components::{button, label, run_state_indicator};
-use gpui_kit::component::input::{Editor, NumberInput};
+use components::{button, label, run_state_indicator, tick_rate_control};
+use gpui_kit::component::input::Editor;
 use gpui_kit::{Context, IntoElement, Render, Window, div, prelude::*, px, relative};
 
 impl Render for WaveApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let status = self.status.clone();
         let palette = Palette::from_global(cx);
         div()
@@ -34,7 +34,7 @@ impl Render for WaveApp {
                             .child(button("Save", &palette).id("save"))
                             .child(button("Save As", &palette).id("save-as"))
                             .child(div().w(px(1.)).h(px(24.)).bg(palette.border))
-                            .child(button("Authenticate", &palette).id("authenticate"))
+                            .child(button("Auth", &palette).id("auth"))
                             .child(button("Upload", &palette).id("upload")),
                     )
                     .child(
@@ -56,26 +56,18 @@ impl Render for WaveApp {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap_0()
+                                    .gap_2()
                                     .child(
                                         button("Run", &palette)
                                             .id("run")
-                                            .rounded_tr(px(0.))
-                                            .rounded_br(px(0.))
                                             .on_click(cx.listener(|this, _, _, cx| this.run(cx))),
                                     )
-                                    .child(
-                                        div().w(px(144.)).flex_shrink_0().child(
-                                            NumberInput::new(&self.tick_rate_input)
-                                                .w_full()
-                                                .rounded_tl(px(0.))
-                                                .rounded_bl(px(0.))
-                                                .suffix(label("t/s", false, &palette))
-                                                .accessibility_label(
-                                                    "Run tick rate in ticks per second",
-                                                ),
-                                        ),
-                                    ),
+                                    .child(tick_rate_control(
+                                        &self.tick_rate_input,
+                                        window,
+                                        cx,
+                                        &palette,
+                                    )),
                             )
                             .child(
                                 button("Halt", &palette)
