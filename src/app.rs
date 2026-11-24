@@ -128,12 +128,12 @@ impl WaveApp {
                     .map(|range| {
                         GutterDecoration::new(range)
                             .with_color(breakpoint_color)
-                            .with_shape(GutterDecorationShape::Circle)
+                            .with_shape(GutterDecorationShape::LineNumberPill)
                     })
                     .chain((!already_set).then(|| {
                         GutterDecoration::new(event.range.clone())
                             .with_color(breakpoint_color)
-                            .with_shape(GutterDecorationShape::Circle)
+                            .with_shape(GutterDecorationShape::LineNumberPill)
                     }))
                     .collect();
                 click_decorations.set(decorations, cx);
@@ -590,7 +590,6 @@ impl WaveApp {
             theme.primary
         };
         let warning_foreground = theme.warning_foreground;
-        let danger_color = theme.danger;
         let highlight_color = theme.primary.alpha(0.14);
         let source = self.editor.read(cx).text().to_string();
         let execution_address = if execution_delay > 0 {
@@ -624,20 +623,9 @@ impl WaveApp {
             let mut gutter_decoration =
                 GutterDecoration::new(range.clone()).with_color(gutter_color);
 
-            let breakpoint_ranges = self.breakpoint_decorations.get_ranges(cx);
-            let has_breakpoint = breakpoint_ranges
-                .iter()
-                .any(|bp_range| bp_range.start == range.start);
-
-            if has_breakpoint {
-                gutter_decoration = gutter_decoration.with_shape(GutterDecorationShape::Circle);
-            }
-
             if execution_delay > 0 {
                 gutter_decoration =
                     gutter_decoration.with_label(execution_delay.to_string(), warning_foreground);
-            } else if has_breakpoint && execution_delay == 0 {
-                gutter_decoration = gutter_decoration.with_label("●".to_string(), danger_color);
             }
 
             self.execution_gutter_decorations

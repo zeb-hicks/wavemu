@@ -56,6 +56,7 @@ struct GutterDecorationLayout {
     marks: Vec<PaintQuad>,
     paths: Vec<(Path, Hsla)>,
     labels: Vec<GutterDecorationLabel>,
+    line_number_pills: Vec<(usize, Hsla)>,
 }
 
 struct GutterDecorationLabel {
@@ -2096,6 +2097,16 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 px(0.)
             };
             let rows = decoration_rows(&state.text, &state.display_map, decoration.range());
+            if decoration.shape() == GutterDecorationShape::LineNumberPill {
+                let rows = match rows {
+                    DecorationRows::Lines { rows, .. } => rows,
+                    DecorationRows::Boundary(row) => row..row.saturating_add(1),
+                };
+                layout
+                    .line_number_pills
+                    .extend(rows.map(|row| (row, color)));
+                continue;
+            }
             if let Some(text) = decoration.label() {
                 let row = match &rows {
                     DecorationRows::Lines { rows, .. } => rows.start,
@@ -2129,6 +2140,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                         rows.start,
                         color,
                     )),
+                    GutterDecorationShape::LineNumberPill => {}
                     GutterDecorationShape::Line => marks.push(line(
                         origin_x,
                         width,
@@ -2173,6 +2185,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                             rows.start,
                             folded,
                         )),
+                        GutterDecorationShape::LineNumberPill => {}
                         GutterDecorationShape::Line => {
                             marks.push(line(
                                 origin_x,
@@ -2227,6 +2240,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                         row,
                         color,
                     )),
+                    GutterDecorationShape::LineNumberPill => {}
                     GutterDecorationShape::Line => marks.push(line(
                         origin_x,
                         width,
@@ -2275,6 +2289,8 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         let click_layout = {
             let state = self.state.read(cx);
             state.extras.gutter_decorations_width().map(|width| {
+                let click_left = width + GUTTER_DECORATION_GAP;
+                let click_width = (line_number_right_edge_offset - click_left).max(px(0.));
                 let mut offset_y = last_layout.visible_top;
                 let mut lines = Vec::new();
                 for (line, &buffer_line) in last_layout
@@ -2293,12 +2309,14 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                         offset_y += height;
                     }
                 }
-                (width, lines)
+                (click_left, click_width, lines)
             })
         };
 
         let mut breakpoint_clicks = Vec::new();
-        if let Some((width, lines)) = click_layout {
+        if let Some((click_left, width, lines)) =
+            click_layout.filter(|(_, width, _)| *width > px(0.))
+        {
             for (buffer_line, line_range, offset_y, line_height) in lines {
                 let click_state = self.state.clone();
                 let mut click = gpui::div()
@@ -2317,7 +2335,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                     })
                     .into_any_element();
                 click.prepaint_as_root(
-                    point(origin_x, bounds.origin.y + offset_y),
+                    point(origin_x + click_left, bounds.origin.y + offset_y),
                     size(width, line_height).into(),
                     window,
                     cx,
@@ -3530,6 +3548,7 @@ pub(super) struct PrepaintState {
     gutter_decorations: Vec<PaintQuad>,
     gutter_paths: Vec<(Path, Hsla)>,
     gutter_labels: Vec<(ShapedLine, Point<Pixels>)>,
+    line_number_pills: Vec<(usize, Hsla)>,
     hover_definition_hitbox: Option<Hitbox>,
     indent_guides_path: Option<Path>,
     /// The whole input, for deciding whether a long press started in it.
@@ -4346,6 +4365,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             .collect();
         let gutter_decorations = gutter_decoration_layout.marks;
         let gutter_paths = gutter_decoration_layout.paths;
+        let line_number_pills = gutter_decoration_layout.line_number_pills;
         let hitbox = window.insert_hitbox(input_bounds, HitboxBehavior::Normal);
         self.request_reveal(
             input_bounds,
@@ -4448,6 +4468,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             gutter_decorations,
             gutter_paths,
             gutter_labels,
+            line_number_pills,
             indent_guides_path,
             fold_icon_layout,
             folded_lines,
@@ -4777,6 +4798,21 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
                     p.x + prepaint.line_number_right_edge_offset - line_no.width,
                     p.y + prepaint.line_number_baseline_offset,
                 );
+                for (pill_row, color) in &prepaint.line_number_pills {
+                    if *pill_row == row_offset as usize {
+                        let pill_height = (line_height - px(4.)).max(px(0.));
+                        let horizontal_padding = px(3.);
+                        let pill_bounds = Bounds::new(
+                            point(
+                                number_origin.x - horizontal_padding,
+                                p.y + (line_height - pill_height).half(),
+                            ),
+                            size(line_no.width + horizontal_padding * 2., pill_height),
+                        );
+                        window
+                            .paint_quad(fill(pill_bounds, *color).corner_radii(pill_height.half()));
+                    }
+                }
                 _ = line_no.paint(
                     number_origin,
                     line_height,
@@ -6929,6 +6965,50 @@ mod tests {
             collection.dispose(cx);
             window.draw(cx).clear(cx);
             assert_eq!(gutter_width(cx), without, "no collection, no strip");
+        });
+    }
+
+    #[gpui::test]
+    fn line_number_pills_render_behind_numbers(cx: &mut TestAppContext) {
+        let text = "one\ntwo";
+        let (editor, window) = decoration_editor(cx, text, false);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, cx| {
+            editor.update(cx, |state, cx| {
+                state.set_gutter_decorations_width(px(24.), cx);
+                state.create_gutter_decorations_collection(
+                    vec![
+                        GutterDecoration::new(4..text.len())
+                            .with_color(gpui::red())
+                            .with_shape(GutterDecorationShape::LineNumberPill),
+                    ],
+                    cx,
+                );
+            });
+            window.draw(cx).clear(cx);
+
+            let state = editor.read(cx);
+            let layout = state.last_layout.as_ref().unwrap();
+            let bounds = state.input_bounds;
+            let gutter = TextElement::new(editor.clone()).layout_gutter_decorations(
+                bounds.origin.x,
+                &bounds,
+                &bounds,
+                layout,
+                None,
+                cx,
+            );
+            assert!(gutter.marks.is_empty());
+            assert_eq!(gutter.line_number_pills, vec![(1, gpui::red().into())]);
+
+            let pills = window
+                .painted_quads()
+                .into_iter()
+                .filter(|quad| quad.background == gpui::red().into())
+                .collect::<Vec<_>>();
+            assert!(pills.iter().any(|quad| {
+                quad.corner_radii.top_left == quad.bounds.size.height.half()
+            }));
         });
     }
 

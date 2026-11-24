@@ -76,6 +76,8 @@ pub enum GutterDecorationShape {
     Bar,
     /// A dot centered on the marked line.
     Circle,
+    /// A rounded background behind the line number.
+    LineNumberPill,
     /// A narrow vertical line centered in the gutter, useful for connecting lines.
     Line,
     /// A rounded, routed arrow connecting the first and last marked lines.
@@ -165,7 +167,7 @@ impl GutterDecoration {
         self
     }
 
-    /// Draw a dot rather than a full-height bar.
+    /// Choose the geometry used to draw the decoration.
     pub fn with_shape(mut self, shape: GutterDecorationShape) -> Self {
         self.shape = shape;
         self
