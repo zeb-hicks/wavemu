@@ -28,17 +28,17 @@ use source_map::{breakpoint_addresses_for_ranges, source_line_for_address, sourc
 const SAMPLE: &str = include_str!("app/sample.w2s");
 const USER_ID: u64 = 0;
 const CODE_START: u16 = 0x0040;
-const DEFAULT_TICK_RATE: u32 = 1000;
+const DEFAULT_TICK_RATE: u32 = 10_000;
 const MIN_TICK_RATE: u32 = 1;
-const MAX_TICK_RATE: u32 = 10_000;
+const MAX_TICK_RATE: u32 = 100_000;
 const MAX_TICKS_PER_UPDATE: usize = 256;
 const MAX_GRAB_SPEED: f32 = 1024.;
-const OVERLAY_SPRING_STIFFNESS: f32 = 120.;
-const OVERLAY_SPRING_DAMPING: f32 = 22.;
+const OVERLAY_SPRING_STIFFNESS: f32 = 320.;
+const OVERLAY_SPRING_DAMPING: f32 = 12.;
 const MAX_OVERLAY_SPRING_ACCELERATION: f32 = 8192.;
-const MAX_OVERLAY_SPRING_STEP: f32 = 0.05;
-const PREVIEW_USER_COUNT: u64 = 16;
-const PREVIEW_USER_COLORS: [u32; 16] = [
+const MAX_OVERLAY_SPRING_STEP: f32 = 0.15;
+const RANDOM_USER_COUNT: u64 = 16;
+const RANDOM_USER_COLORS: [u32; 16] = [
     0xff6b6b, 0xffa94d, 0xffd43b, 0xa9e34b, 0x69db7c, 0x38d9a9, 0x3bc9db, 0x4dabf7, 0x748ffc,
     0x9775fa, 0xda77f2, 0xf783ac, 0xff8787, 0x66d9e8, 0x94d82d, 0xfcc419,
 ];
@@ -899,7 +899,7 @@ impl WaveApp {
 }
 
 fn populate_preview_users(vm: &mut SimulationVM) {
-    for (user_id, color) in (1..=PREVIEW_USER_COUNT).zip(PREVIEW_USER_COLORS) {
+    for (user_id, color) in (1..=RANDOM_USER_COUNT).zip(RANDOM_USER_COLORS) {
         let user = vm.make_user(user_id);
         user.user_color = color;
         user.user_color_loaded = true;

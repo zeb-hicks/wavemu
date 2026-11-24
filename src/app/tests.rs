@@ -7,7 +7,7 @@ fn preview_users_spawn_with_randomized_ship_motion() {
     let mut vm = SimulationVM::new();
     populate_preview_users(&mut vm);
 
-    for user_id in 1..=PREVIEW_USER_COUNT {
+    for user_id in 1..=RANDOM_USER_COUNT {
         let user = vm
             .find_user(user_id)
             .expect("every preview user should be initialized");
