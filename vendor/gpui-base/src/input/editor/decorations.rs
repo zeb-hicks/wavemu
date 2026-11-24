@@ -78,13 +78,15 @@ pub enum GutterDecorationShape {
     Circle,
     /// A rounded background behind the line number.
     LineNumberPill,
+    /// A rectangular execution indicator over the line number with a right-pointing tip.
+    LineNumberIndicator,
     /// A narrow vertical line centered in the gutter, useful for connecting lines.
     Line,
     /// A rounded, routed arrow connecting the first and last marked lines.
     JumpArrow,
 }
 
-/// A mark that the editor draws in a gutter strip before or after the line numbers.
+/// A mark that the editor draws in the gutter, including on top of line numbers.
 ///
 /// A non-empty range marks every line it touches. This matches Monaco's
 /// [`linesDecorationsClassName`](https://microsoft.github.io/monaco-editor/typedoc/interfaces/editor_editor_api.editor.IModelDecorationOptions.html#linesDecorationsClassName)
@@ -103,6 +105,7 @@ pub struct GutterDecoration {
     shape: GutterDecorationShape,
     label: Option<String>,
     label_color: Option<Hsla>,
+    line_number_text: Option<(String, Hsla)>,
     after_line_numbers: bool,
     lane: usize,
     jump_arrow_source_at_top: bool,
@@ -118,6 +121,7 @@ impl GutterDecoration {
             shape: GutterDecorationShape::Bar,
             label: None,
             label_color: None,
+            line_number_text: None,
             after_line_numbers: false,
             lane: 0,
             jump_arrow_source_at_top: false,
@@ -178,6 +182,19 @@ impl GutterDecoration {
         self.label = Some(label.into());
         self.label_color = Some(color);
         self
+    }
+
+    /// Replace the line number inside a line-number indicator.
+    pub fn with_line_number_text(mut self, text: impl Into<String>, color: Hsla) -> Self {
+        self.line_number_text = Some((text.into(), color));
+        self
+    }
+
+    /// Text to display instead of the line number inside a line-number indicator.
+    pub fn line_number_text(&self) -> Option<(&str, Hsla)> {
+        self.line_number_text
+            .as_ref()
+            .map(|(text, color)| (text.as_str(), *color))
     }
 
     /// Draw the mark in the gutter after the line numbers.

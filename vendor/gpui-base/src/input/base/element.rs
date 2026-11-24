@@ -56,7 +56,19 @@ struct GutterDecorationLayout {
     marks: Vec<PaintQuad>,
     paths: Vec<(Path, Hsla)>,
     labels: Vec<GutterDecorationLabel>,
-    line_number_pills: Vec<(usize, Hsla)>,
+    line_number_pills: Vec<LineNumberPill>,
+    line_number_indicators: Vec<LineNumberIndicator>,
+}
+
+struct LineNumberPill {
+    row: usize,
+    color: Hsla,
+}
+
+struct LineNumberIndicator {
+    row: usize,
+    color: Hsla,
+    text: Option<(String, Hsla)>,
 }
 
 struct GutterDecorationLabel {
@@ -1784,7 +1796,10 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         }
 
         if let Some(width) = state.extras.gutter_decorations_width() {
-            line_number_width += width + GUTTER_DECORATION_GAP;
+            line_number_width += width;
+            if width > px(0.) {
+                line_number_width += GUTTER_DECORATION_GAP;
+            }
         }
 
         if let Some(width) = after_line_numbers_width {
@@ -2104,7 +2119,24 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 };
                 layout
                     .line_number_pills
-                    .extend(rows.map(|row| (row, color)));
+                    .extend(rows.map(|row| LineNumberPill { row, color }));
+                continue;
+            }
+            if decoration.shape() == GutterDecorationShape::LineNumberIndicator {
+                let rows = match rows {
+                    DecorationRows::Lines { rows, .. } => rows,
+                    DecorationRows::Boundary(row) => row..row.saturating_add(1),
+                };
+                let text = decoration
+                    .line_number_text()
+                    .map(|(text, color)| (text.to_owned(), color));
+                layout
+                    .line_number_indicators
+                    .extend(rows.map(|row| LineNumberIndicator {
+                        row,
+                        color,
+                        text: text.clone(),
+                    }));
                 continue;
             }
             if let Some(text) = decoration.label() {
@@ -2140,7 +2172,8 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                         rows.start,
                         color,
                     )),
-                    GutterDecorationShape::LineNumberPill => {}
+                    GutterDecorationShape::LineNumberPill
+                    | GutterDecorationShape::LineNumberIndicator => {}
                     GutterDecorationShape::Line => marks.push(line(
                         origin_x,
                         width,
@@ -2185,7 +2218,8 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                             rows.start,
                             folded,
                         )),
-                        GutterDecorationShape::LineNumberPill => {}
+                        GutterDecorationShape::LineNumberPill
+                        | GutterDecorationShape::LineNumberIndicator => {}
                         GutterDecorationShape::Line => {
                             marks.push(line(
                                 origin_x,
@@ -2240,7 +2274,8 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                         row,
                         color,
                     )),
-                    GutterDecorationShape::LineNumberPill => {}
+                    GutterDecorationShape::LineNumberPill
+                    | GutterDecorationShape::LineNumberIndicator => {}
                     GutterDecorationShape::Line => marks.push(line(
                         origin_x,
                         width,
@@ -2289,7 +2324,12 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         let click_layout = {
             let state = self.state.read(cx);
             state.extras.gutter_decorations_width().map(|width| {
-                let click_left = width + GUTTER_DECORATION_GAP;
+                let click_left = width
+                    + if width > px(0.) {
+                        GUTTER_DECORATION_GAP
+                    } else {
+                        px(0.)
+                    };
                 let click_width = (line_number_right_edge_offset - click_left).max(px(0.));
                 let mut offset_y = last_layout.visible_top;
                 let mut lines = Vec::new();
@@ -3548,7 +3588,9 @@ pub(super) struct PrepaintState {
     gutter_decorations: Vec<PaintQuad>,
     gutter_paths: Vec<(Path, Hsla)>,
     gutter_labels: Vec<(ShapedLine, Point<Pixels>)>,
-    line_number_pills: Vec<(usize, Hsla)>,
+    line_number_pills: Vec<LineNumberPill>,
+    line_number_indicators: Vec<LineNumberIndicator>,
+    line_number_indicator_texts: Vec<(usize, ShapedLine)>,
     hover_definition_hitbox: Option<Hitbox>,
     indent_guides_path: Option<Path>,
     /// The whole input, for deciding whether a long press started in it.
@@ -4363,9 +4405,30 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
                 (shaped, origin)
             })
             .collect();
+        let line_number_indicator_texts = gutter_decoration_layout
+            .line_number_indicators
+            .iter()
+            .filter_map(|indicator| {
+                let (text, color) = indicator.text.as_ref()?;
+                let text: SharedString = text.clone().into();
+                let runs = [TextRun {
+                    len: text.len(),
+                    font: font.clone(),
+                    color: *color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                }];
+                let shaped = window
+                    .text_system()
+                    .shape_line(text, label_size, &runs, None);
+                Some((indicator.row, shaped))
+            })
+            .collect();
         let gutter_decorations = gutter_decoration_layout.marks;
         let gutter_paths = gutter_decoration_layout.paths;
         let line_number_pills = gutter_decoration_layout.line_number_pills;
+        let line_number_indicators = gutter_decoration_layout.line_number_indicators;
         let hitbox = window.insert_hitbox(input_bounds, HitboxBehavior::Normal);
         self.request_reveal(
             input_bounds,
@@ -4469,6 +4532,8 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             gutter_paths,
             gutter_labels,
             line_number_pills,
+            line_number_indicators,
+            line_number_indicator_texts,
             indent_guides_path,
             fold_icon_layout,
             folded_lines,
@@ -4798,29 +4863,94 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
                     p.x + prepaint.line_number_right_edge_offset - line_no.width,
                     p.y + prepaint.line_number_baseline_offset,
                 );
-                for (pill_row, color) in &prepaint.line_number_pills {
-                    if *pill_row == row_offset as usize {
-                        let pill_height = (line_height - px(4.)).max(px(0.));
-                        let horizontal_padding = px(3.);
-                        let pill_bounds = Bounds::new(
-                            point(
-                                number_origin.x - horizontal_padding,
-                                p.y + (line_height - pill_height).half(),
-                            ),
-                            size(line_no.width + horizontal_padding * 2., pill_height),
-                        );
-                        window
-                            .paint_quad(fill(pill_bounds, *color).corner_radii(pill_height.half()));
-                    }
+                let row = row_offset as usize;
+                for pill in prepaint
+                    .line_number_pills
+                    .iter()
+                    .filter(|pill| pill.row == row)
+                {
+                    let pill_height = (line_height - px(4.)).max(px(0.));
+                    let horizontal_padding = px(3.);
+                    let pill_bounds = Bounds::new(
+                        point(
+                            number_origin.x - horizontal_padding,
+                            p.y + (line_height - pill_height).half(),
+                        ),
+                        size(line_no.width + horizontal_padding * 2., pill_height),
+                    );
+                    window
+                        .paint_quad(fill(pill_bounds, pill.color).corner_radii(pill_height.half()));
                 }
-                _ = line_no.paint(
-                    number_origin,
-                    line_height,
-                    TextAlign::Left,
-                    None,
-                    window,
-                    cx,
-                );
+
+                let indicator = prepaint
+                    .line_number_indicators
+                    .iter()
+                    .find(|indicator| indicator.row == row);
+                let indicator_text = prepaint
+                    .line_number_indicator_texts
+                    .iter()
+                    .find(|(label_row, _)| *label_row == row)
+                    .map(|(_, text)| text);
+                if let Some(indicator) = indicator {
+                    let text_width = indicator_text.map_or(px(0.), |text| text.width);
+                    let content_width = line_no.width.max(text_width);
+                    let content_origin_x = number_origin.x - (content_width - line_no.width).half();
+                    let indicator_height = (line_height - px(4.)).max(px(0.));
+                    let horizontal_padding = px(3.);
+                    let indicator_bounds = Bounds::new(
+                        point(
+                            content_origin_x - horizontal_padding,
+                            p.y + (line_height - indicator_height).half(),
+                        ),
+                        size(content_width + horizontal_padding * 2., indicator_height),
+                    );
+                    let mut arrow = gpui::PathBuilder::fill();
+                    arrow.move_to(point(indicator_bounds.left() - px(6.), indicator_bounds.top()));
+                    arrow.line_to(point(
+                        indicator_bounds.right() - px(1.),
+                        indicator_bounds.top(),
+                    ));
+                    arrow.line_to(point(
+                        indicator_bounds.right() + px(7.),
+                        indicator_bounds.center().y,
+                    ));
+                    arrow.line_to(point(
+                        indicator_bounds.right() - px(1.),
+                        indicator_bounds.bottom(),
+                    ));
+                    arrow.line_to(point(indicator_bounds.left() - px(6.), indicator_bounds.bottom()));
+                    arrow.line_to(point(indicator_bounds.left() + px(2.), indicator_bounds.center().y));
+                    arrow.close();
+                    if let Some(arrow) = arrow.build().ok() {
+                        window.paint_path(arrow, indicator.color);
+                    }
+
+                    if let Some(text) = indicator_text {
+                        let text_origin = point(
+                            content_origin_x + (content_width - text.width).half(),
+                            p.y + prepaint.line_number_baseline_offset,
+                        );
+                        _ = text.paint(text_origin, line_height, TextAlign::Left, None, window, cx);
+                    } else {
+                        _ = line_no.paint(
+                            number_origin,
+                            line_height,
+                            TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        );
+                    }
+                } else {
+                    _ = line_no.paint(
+                        number_origin,
+                        line_height,
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+                }
                 row_offset += *rows as isize;
 
                 // Add ghost line height after cursor row for line numbers alignment
@@ -6999,16 +7129,103 @@ mod tests {
                 cx,
             );
             assert!(gutter.marks.is_empty());
-            assert_eq!(gutter.line_number_pills, vec![(1, gpui::red().into())]);
+            assert_eq!(gutter.line_number_pills.len(), 1);
+            assert_eq!(gutter.line_number_pills[0].row, 1);
+            assert_eq!(gutter.line_number_pills[0].color, gpui::red().into());
 
             let pills = window
                 .painted_quads()
                 .into_iter()
                 .filter(|quad| quad.background == gpui::red().into())
                 .collect::<Vec<_>>();
-            assert!(pills.iter().any(|quad| {
-                quad.corner_radii.top_left == quad.bounds.size.height.half()
+            assert!(
+                pills
+                    .iter()
+                    .any(|quad| { quad.corner_radii.top_left == quad.bounds.size.height.half() })
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn line_number_indicator_overlays_breakpoint_pills_and_replaces_the_number(
+        cx: &mut TestAppContext,
+    ) {
+        let text = "one\ntwo";
+        let (editor, window) = decoration_editor(cx, text, false);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let line_number_width_without_pill = cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            editor
+                .read(cx)
+                .last_layout
+                .as_ref()
+                .unwrap()
+                .line_number_width
+        });
+        cx.update(|window, cx| {
+            editor.update(cx, |state, cx| {
+                state.set_gutter_decorations_width(px(0.), cx);
+                state.create_gutter_decorations_collection(
+                    vec![
+                        GutterDecoration::new(4..text.len())
+                            .with_color(gpui::red())
+                            .with_shape(GutterDecorationShape::LineNumberPill),
+                    ],
+                    cx,
+                );
+                state.create_gutter_decorations_collection(
+                    vec![
+                        GutterDecoration::new(0..3)
+                            .with_color(gpui::green())
+                            .with_shape(GutterDecorationShape::LineNumberIndicator),
+                        GutterDecoration::new(4..text.len())
+                            .with_color(gpui::blue())
+                            .with_shape(GutterDecorationShape::LineNumberIndicator)
+                            .with_line_number_text("64", gpui::white()),
+                    ],
+                    cx,
+                );
+            });
+            window.draw(cx).clear(cx);
+
+            let state = editor.read(cx);
+            let layout = state.last_layout.as_ref().unwrap();
+            assert_eq!(layout.line_number_width, line_number_width_without_pill);
+            let bounds = state.input_bounds;
+            let gutter = TextElement::new(editor.clone()).layout_gutter_decorations(
+                bounds.origin.x,
+                &bounds,
+                &bounds,
+                layout,
+                None,
+                cx,
+            );
+            assert_eq!(gutter.line_number_pills.len(), 1);
+            let pill = &gutter.line_number_pills[0];
+            assert_eq!(pill.row, 1);
+            assert_eq!(pill.color, gpui::red().into());
+            assert_eq!(gutter.line_number_indicators.len(), 2);
+            assert_eq!(gutter.line_number_indicators[0].row, 0);
+            assert!(gutter.line_number_indicators[0].text.is_none());
+            let indicator = &gutter.line_number_indicators[1];
+            assert_eq!(indicator.row, 1);
+            assert_eq!(
+                indicator.text.as_ref(),
+                Some(&("64".to_owned(), gpui::white().into()))
+            );
+            assert!(gutter.labels.is_empty());
+
+            let painted = window.painted_quads();
+            assert!(painted.iter().any(|quad| {
+                quad.background == gpui::red().into()
+                    && quad.corner_radii.top_left == quad.bounds.size.height.half()
             }));
+            assert!(
+                !painted
+                    .iter()
+                    .any(|quad| quad.background == gpui::blue().into()),
+                "the indicator is drawn as a path, not a rectangle quad"
+            );
         });
     }
 

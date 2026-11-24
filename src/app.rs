@@ -99,7 +99,7 @@ impl WaveApp {
             compiler_range_highlights,
             compiler_underlines,
         ) = editor.update(cx, |state, cx| {
-            state.set_gutter_decorations_width(px(40.), cx);
+            state.set_gutter_decorations_width(px(0.), cx);
             let execution_gutter = state.create_gutter_decorations_collection(Vec::new(), cx);
             let breakpoints = state.create_gutter_decorations_collection(Vec::new(), cx);
             let jumps = state.create_gutter_decorations_collection(Vec::new(), cx);
@@ -118,7 +118,7 @@ impl WaveApp {
         });
         let click_decorations = breakpoint_decorations.clone();
         let breakpoint_subscription =
-            cx.subscribe(&editor, move |_, _, event: &GutterClickEvent, cx| {
+            cx.subscribe(&editor, move |this, _, event: &GutterClickEvent, cx| {
                 let breakpoint_color = gpui_kit::component::Theme::global(cx).danger;
                 let ranges = click_decorations.get_ranges(cx);
                 let already_set = ranges.iter().any(|range| range.start == event.range.start);
@@ -137,6 +137,7 @@ impl WaveApp {
                     }))
                     .collect();
                 click_decorations.set(decorations, cx);
+                this.update_execution_line(cx);
             });
         let changed_underlines = compiler_underlines.clone();
         let changed_highlights = compiler_range_highlights.clone();
@@ -582,14 +583,10 @@ impl WaveApp {
     fn update_execution_line(&mut self, cx: &mut Context<Self>) {
         let theme = gpui_kit::component::Theme::global(cx);
         let execution_delay = self.execution_delay();
-        let gutter_color = if execution_delay > 0 {
-            theme.warning
-        } else if self.run_state == VmRunState::Running {
-            theme.success
-        } else {
-            theme.primary
-        };
-        let warning_foreground = theme.warning_foreground;
+        let accent_color = theme.primary;
+        let accent_foreground = theme.primary_foreground;
+        let breakpoint_color = theme.danger;
+        let breakpoint_foreground = theme.danger_foreground;
         let highlight_color = theme.primary.alpha(0.14);
         let source = self.editor.read(cx).text().to_string();
         let execution_address = if execution_delay > 0 {
@@ -620,12 +617,28 @@ impl WaveApp {
                 ],
                 cx,
             );
-            let mut gutter_decoration =
-                GutterDecoration::new(range.clone()).with_color(gutter_color);
+            let has_breakpoint = self
+                .breakpoint_decorations
+                .get_ranges(cx)
+                .iter()
+                .any(|breakpoint| breakpoint.start < range.end && range.start < breakpoint.end);
+            let indicator_color = if has_breakpoint {
+                breakpoint_color
+            } else {
+                accent_color
+            };
+            let indicator_foreground = if has_breakpoint {
+                breakpoint_foreground
+            } else {
+                accent_foreground
+            };
+            let mut gutter_decoration = GutterDecoration::new(range.clone())
+                .with_color(indicator_color)
+                .with_shape(GutterDecorationShape::LineNumberIndicator);
 
             if execution_delay > 0 {
-                gutter_decoration =
-                    gutter_decoration.with_label(execution_delay.to_string(), warning_foreground);
+                gutter_decoration = gutter_decoration
+                    .with_line_number_text(execution_delay.to_string(), indicator_foreground);
             }
 
             self.execution_gutter_decorations
