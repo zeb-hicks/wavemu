@@ -1,4 +1,9 @@
-use std::{collections::BTreeSet, rc::Rc, time::Duration};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    rc::Rc,
+    time::Duration,
+};
 
 use gpui_kit::base::StepAction;
 use gpui_kit::base::input::{
@@ -7,7 +12,7 @@ use gpui_kit::base::input::{
 };
 use gpui_kit::component::Theme;
 use gpui_kit::component::input::{EditorState, InputState};
-use gpui_kit::{App, Context, Entity, Subscription, Window, prelude::*, px};
+use gpui_kit::{App, Context, Entity, PathPromptOptions, Subscription, Window, prelude::*, px};
 use meivm2::{SimulationVM, VMAccessPriv};
 use waveasm::{AssembledProgram, AssemblyDiagnostic, assemble_with_diagnostics};
 
@@ -81,6 +86,7 @@ pub(crate) struct WaveApp {
     program: Option<AssembledProgram>,
     pending_auto_program: Option<(AssembledProgram, String)>,
     loaded_source: Option<String>,
+    current_file: Option<PathBuf>,
     run_state: VmRunState,
     code_view: CodeView,
     run_generation: u64,
@@ -190,6 +196,7 @@ impl WaveApp {
             program: None,
             pending_auto_program: None,
             loaded_source: None,
+            current_file: None,
             run_state: VmRunState::Halted,
             code_view: CodeView::Code,
             run_generation: 0,
@@ -203,6 +210,157 @@ impl WaveApp {
 
     fn compile_and_load(&mut self, cx: &mut Context<Self>) {
         self.compile_current_source(true, cx);
+    }
+
+    fn open_file(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Open Wave2 Assembly".into()),
+        });
+
+        cx.spawn(async move |this, cx| {
+            let result = match receiver.await {
+                Ok(Ok(Some(mut paths))) => {
+                    let Some(path) = paths.pop() else {
+                        return;
+                    };
+                    let display_path = path.display().to_string();
+                    let current_file = path.clone();
+                    cx.background_executor()
+                        .spawn(async move { std::fs::read_to_string(path) })
+                        .await
+                        .map_err(|error| format!("Could not open {display_path}: {error}"))
+                        .map(|source| (source, current_file))
+                }
+                Ok(Ok(None)) => return,
+                Ok(Err(error)) => Err(format!("Could not open file picker: {error}")),
+                Err(error) => Err(format!("File picker response failed: {error}")),
+            };
+
+            let Some(entity) = this.upgrade() else {
+                return;
+            };
+            entity.update(cx, |this, cx| match result {
+                Ok((source, path)) => {
+                    let editor = this.editor.clone();
+                    if cx
+                        .with_window(editor.entity_id(), |window, cx| {
+                            editor.update(cx, |state, cx| state.set_value(source, window, cx));
+                        })
+                        .is_some()
+                    {
+                        this.compile_generation = this.compile_generation.wrapping_add(1);
+                        this.pending_auto_program = None;
+                        this.breakpoint_decorations.clear(cx);
+                        this.current_file = Some(path);
+                        this.compile_and_load(cx);
+                    } else {
+                        this.status =
+                            "Could not load the file because the editor window is unavailable."
+                                .to_owned();
+                        cx.notify();
+                    }
+                }
+                Err(error) => {
+                    this.status = error;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn save_file(&mut self, cx: &mut Context<Self>) {
+        let source = self.editor.read(cx).text().to_string();
+        if let Some(path) = self.current_file.clone() {
+            self.write_file(path, source, cx);
+        } else {
+            self.save_file_as_source(source, cx);
+        }
+    }
+
+    fn save_file_as(&mut self, cx: &mut Context<Self>) {
+        let source = self.editor.read(cx).text().to_string();
+        self.save_file_as_source(source, cx);
+    }
+
+    fn save_file_as_source(&mut self, source: String, cx: &mut Context<Self>) {
+        let directory = self
+            .current_file
+            .as_deref()
+            .and_then(Path::parent)
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        let suggested_name = self
+            .current_file
+            .as_deref()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            .unwrap_or("program.w2s")
+            .to_owned();
+        let receiver = cx.prompt_for_new_path(&directory, Some(&suggested_name));
+
+        cx.spawn(async move |this, cx| {
+            let path = match receiver.await {
+                Ok(Ok(Some(path))) => path,
+                Ok(Ok(None)) => return,
+                Ok(Err(error)) => {
+                    let message = format!("Could not open save dialog: {error}");
+                    if let Some(entity) = this.upgrade() {
+                        entity.update(cx, |this, cx| {
+                            this.status = message;
+                            cx.notify();
+                        });
+                    }
+                    return;
+                }
+                Err(error) => {
+                    let message = format!("Save dialog response failed: {error}");
+                    if let Some(entity) = this.upgrade() {
+                        entity.update(cx, |this, cx| {
+                            this.status = message;
+                            cx.notify();
+                        });
+                    }
+                    return;
+                }
+            };
+
+            if let Some(entity) = this.upgrade() {
+                entity.update(cx, |this, cx| this.write_file(path, source, cx));
+            }
+        })
+        .detach();
+    }
+
+    fn write_file(&mut self, path: PathBuf, source: String, cx: &mut Context<Self>) {
+        let display_path = path.display().to_string();
+        cx.spawn(async move |this, cx| {
+            let (path, result) = cx
+                .background_executor()
+                .spawn(async move {
+                    let result = std::fs::write(&path, source);
+                    (path, result)
+                })
+                .await;
+
+            if let Some(entity) = this.upgrade() {
+                entity.update(cx, |this, cx| match result {
+                    Ok(()) => {
+                        this.current_file = Some(path);
+                        this.status = format!("Saved {display_path}.");
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        this.status = format!("Could not save {display_path}: {error}");
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     fn schedule_auto_compile(&mut self, cx: &mut Context<Self>) {

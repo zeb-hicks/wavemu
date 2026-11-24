@@ -32,9 +32,21 @@ impl Render for WaveApp {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(button("Open", &palette).id("open"))
-                            .child(button("Save", &palette).id("save"))
-                            .child(button("Save As", &palette).id("save-as"))
+                            .child(
+                                button("Open", &palette)
+                                    .id("open")
+                                    .on_click(cx.listener(|this, _, _, cx| this.open_file(cx))),
+                            )
+                            .child(
+                                button("Save", &palette)
+                                    .id("save")
+                                    .on_click(cx.listener(|this, _, _, cx| this.save_file(cx))),
+                            )
+                            .child(
+                                button("Save As", &palette)
+                                    .id("save-as")
+                                    .on_click(cx.listener(|this, _, _, cx| this.save_file_as(cx))),
+                            )
                             .child(div().w(px(1.)).h(px(24.)).bg(palette.border))
                             .child(button("Auth", &palette).id("auth"))
                             .child(button("Upload", &palette).id("upload")),
