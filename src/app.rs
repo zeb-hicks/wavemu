@@ -137,6 +137,7 @@ impl WaveApp {
                     }))
                     .collect();
                 click_decorations.set(decorations, cx);
+                this.sync_vm_breakpoints(cx);
                 this.update_execution_line(cx);
             });
         let changed_underlines = compiler_underlines.clone();
@@ -337,6 +338,7 @@ impl WaveApp {
             program.memory.len()
         );
         self.program = Some(program);
+        self.sync_vm_breakpoints(cx);
         self.update_execution_line(cx);
     }
 
@@ -360,12 +362,14 @@ impl WaveApp {
         for (address, word) in program.memory.iter().copied().enumerate() {
             self.vm
                 .make_user(USER_ID)
-                .write_priv(0, address as u16, word);
+                .proc
+                .write_priv(address as u16, word);
         }
         for (offset, word) in program.code.iter().copied().enumerate() {
             self.vm
                 .make_user(USER_ID)
-                .write_priv(0, CODE_START + offset as u16, word);
+                .proc
+                .write_priv(CODE_START + offset as u16, word);
         }
         self.vm.user_restart(USER_ID);
         self.loaded_source = Some(source.to_owned());
@@ -377,9 +381,15 @@ impl WaveApp {
         self.vm.user_halt(USER_ID);
         self.vm.user_run(USER_ID);
         self.tick_vm_once();
+        let breakpoint_hit = self.vm_breakpoint_hit();
         self.vm.user_halt(USER_ID);
-        self.run_state = VmRunState::Halted;
-        self.status = "Executed one Wave2 tick.".to_owned();
+        if let Some(address) = breakpoint_hit {
+            self.run_state = VmRunState::Breakpoint(address);
+            self.status = format!("Stopped at breakpoint 0x{address:04X}.");
+        } else {
+            self.run_state = VmRunState::Halted;
+            self.status = "Executed one Wave2 tick.".to_owned();
+        }
         self.load_pending_program_if_halted(cx);
         self.update_execution_line(cx);
         cx.notify();
@@ -410,19 +420,6 @@ impl WaveApp {
         };
         self.tick_rate = tick_rate;
 
-        let breakpoint_addresses = self.breakpoint_addresses(cx);
-        let pc = self.current_pc().unwrap_or(CODE_START);
-        let resume_from_breakpoint = matches!(self.run_state, VmRunState::Breakpoint(_));
-        if !resume_from_breakpoint && breakpoint_addresses.contains(&pc) {
-            self.vm.user_halt(USER_ID);
-            self.run_state = VmRunState::Breakpoint(pc);
-            self.status = format!("Stopped at breakpoint 0x{pc:04X}.");
-            self.update_execution_line(cx);
-            cx.notify();
-            return;
-        }
-
-        let ignored_pc = resume_from_breakpoint.then_some(pc);
         self.cancel_run();
         let run_generation = self.run_generation;
         self.vm.user_run(USER_ID);
@@ -432,7 +429,6 @@ impl WaveApp {
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let mut ignored_pc = ignored_pc;
             let mut tick_accumulator = 0.0;
             let mut last_update = cx.background_executor().now();
 
@@ -477,23 +473,16 @@ impl WaveApp {
                         .min(MAX_TICKS_PER_UPDATE as f64);
                     let ticks_to_run = tick_accumulator.floor() as usize;
                     tick_accumulator -= ticks_to_run as f64;
-                    let breakpoint_addresses = this.breakpoint_addresses(cx);
 
                     for _ in 0..ticks_to_run {
-                        let pc = this.current_pc().unwrap_or(CODE_START);
-                        if ignored_pc != Some(pc) && breakpoint_addresses.contains(&pc) {
-                            this.vm.user_halt(USER_ID);
-                            this.run_state = VmRunState::Breakpoint(pc);
-                            this.status = format!("Stopped at breakpoint 0x{pc:04X}.");
+                        this.tick_vm_once();
+                        if let Some(address) = this.vm_breakpoint_hit() {
+                            this.run_state = VmRunState::Breakpoint(address);
+                            this.status = format!("Stopped at breakpoint 0x{address:04X}.");
                             this.load_pending_program_if_halted(cx);
                             this.update_execution_line(cx);
                             cx.notify();
                             return false;
-                        }
-
-                        this.tick_vm_once();
-                        if ignored_pc.is_some_and(|ignored| this.current_pc() != Some(ignored)) {
-                            ignored_pc = None;
                         }
                         if !this
                             .vm
@@ -529,6 +518,7 @@ impl WaveApp {
         if let Some(program) = self.program.clone() {
             if let Some(source) = self.loaded_source.clone() {
                 self.load_program(&program, &source);
+                self.sync_vm_breakpoints(cx);
             }
             self.status = "CPU reset and program restarted.".to_owned();
         } else {
@@ -556,19 +546,17 @@ impl WaveApp {
         self.run_generation = self.run_generation.wrapping_add(1);
     }
 
-    fn current_pc(&self) -> Option<u16> {
+    fn current_pc(&mut self) -> Option<u16> {
         self.vm.find_user(USER_ID).map(|user| user.proc.ins_ptr.x)
     }
 
     fn tick_vm_once(&mut self) {
         self.vm.tick(1);
-        self.executing_instruction = current_instruction_address(&self.vm);
+        self.executing_instruction = current_instruction_address(&mut self.vm);
     }
 
-    fn execution_delay(&self) -> u32 {
-        self.vm
-            .find_user(USER_ID)
-            .map_or(0, |user| user.proc.sleep_for)
+    fn execution_delay(&mut self) -> u32 {
+        execution_delay(&mut self.vm)
     }
 
     fn breakpoint_addresses(&self, cx: &App) -> BTreeSet<u16> {
@@ -578,6 +566,15 @@ impl WaveApp {
 
         let ranges = self.breakpoint_decorations.get_ranges(cx);
         breakpoint_addresses_for_ranges(source, &ranges, &program.source_map)
+    }
+
+    fn sync_vm_breakpoints(&mut self, cx: &App) {
+        let addresses = self.breakpoint_addresses(cx);
+        sync_vm_breakpoints(&mut self.vm, &addresses);
+    }
+
+    fn vm_breakpoint_hit(&mut self) -> Option<u16> {
+        vm_breakpoint_hit(&mut self.vm)
     }
 
     fn update_execution_line(&mut self, cx: &mut Context<Self>) {
@@ -650,8 +647,41 @@ impl WaveApp {
     }
 }
 
-fn current_instruction_address(vm: &SimulationVM) -> Option<u16> {
+fn current_instruction_address(vm: &mut SimulationVM) -> Option<u16> {
     vm.find_user(USER_ID).map(|user| user.proc.current_ins_addr)
+}
+
+fn sync_vm_breakpoints(vm: &mut SimulationVM, addresses: &BTreeSet<u16>) {
+    let proc = &mut vm.make_user(USER_ID).proc;
+    let existing = proc.breakpoints.clone();
+
+    for address in existing {
+        if !addresses.contains(&address) {
+            proc.remove_breakpoint(address);
+        }
+    }
+    for address in addresses {
+        proc.set_breakpoint(*address);
+    }
+}
+
+fn vm_breakpoint_hit(vm: &mut SimulationVM) -> Option<u16> {
+    vm.find_user(USER_ID)
+        .and_then(|user| user.proc.breakpoint_hit())
+}
+
+fn execution_delay(vm: &mut SimulationVM) -> u32 {
+    vm.find_user(USER_ID)
+        .and_then(|user| {
+            let status = user.proc.to_string();
+            status
+                .split_once("ria=")?
+                .0
+                .strip_prefix("SLEEP ")?
+                .parse()
+                .ok()
+        })
+        .unwrap_or(0)
 }
 
 fn parse_tick_rate(value: &str) -> Option<u32> {

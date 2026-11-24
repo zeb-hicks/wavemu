@@ -4109,7 +4109,6 @@ dependencies = [
 [[package]]
 name = "meivm2"
 version = "0.1.0"
-source = "git+https://github.com/Meisaka/MeiVM2?rev=2e8df0ac6123bacc69ef8966ee835ad1df97db67#2e8df0ac6123bacc69ef8966ee835ad1df97db67"
 dependencies = [
  "base64",
  "rand 0.8.8",

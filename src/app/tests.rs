@@ -71,7 +71,8 @@ fn assembled_code_runs_in_meivm2() {
     vm.user_reset(USER_ID);
     for (offset, word) in program.code.into_iter().enumerate() {
         vm.make_user(USER_ID)
-            .write_priv(0, CODE_START + offset as u16, word);
+            .proc
+            .write_priv(CODE_START + offset as u16, word);
     }
     vm.user_restart(USER_ID);
     vm.user_run(USER_ID);
@@ -88,11 +89,12 @@ fn upstream_memory_section_loads_into_the_vm() {
     let mut vm = SimulationVM::new();
     vm.user_reset(USER_ID);
     for (address, word) in program.memory.into_iter().enumerate() {
-        vm.make_user(USER_ID).write_priv(0, address as u16, word);
+        vm.make_user(USER_ID).proc.write_priv(address as u16, word);
     }
     for (offset, word) in program.code.into_iter().enumerate() {
         vm.make_user(USER_ID)
-            .write_priv(0, CODE_START + offset as u16, word);
+            .proc
+            .write_priv(CODE_START + offset as u16, word);
     }
     vm.user_restart(USER_ID);
     vm.user_run(USER_ID);
@@ -141,6 +143,40 @@ fn breakpoint_ranges_map_to_instruction_addresses() {
         )
         .is_empty()
     );
+}
+
+#[test]
+fn vm_breakpoints_stop_before_an_instruction_and_resume_once() {
+    let source = ".code\nnop\nhalt\n";
+    let program = assemble(source).unwrap();
+    let breakpoint_offset = source.find("nop").unwrap();
+    let addresses = breakpoint_addresses_for_ranges(
+        source,
+        &[breakpoint_offset..breakpoint_offset + "nop".len()],
+        &program.source_map,
+    );
+    let mut vm = SimulationVM::new();
+    vm.user_reset(USER_ID);
+    for (offset, word) in program.code.into_iter().enumerate() {
+        vm.make_user(USER_ID)
+            .proc
+            .write_priv(CODE_START + offset as u16, word);
+    }
+    vm.user_restart(USER_ID);
+    sync_vm_breakpoints(&mut vm, &addresses);
+
+    vm.user_run(USER_ID);
+    vm.tick(1);
+    let user = vm.find_user(USER_ID).unwrap();
+    assert_eq!(user.proc.breakpoint_hit(), Some(CODE_START));
+    assert_eq!(user.proc.ins_ptr.x, CODE_START);
+    assert!(!user.proc.is_running);
+
+    vm.user_run(USER_ID);
+    vm.tick(1);
+    let user = vm.find_user(USER_ID).unwrap();
+    assert_eq!(user.proc.breakpoint_hit(), None);
+    assert_eq!(user.proc.ins_ptr.x, CODE_START + 1);
 }
 
 #[test]
@@ -203,25 +239,26 @@ fn execution_tracking_keeps_the_instruction_during_delay_ticks() {
     vm.user_reset(USER_ID);
     for (offset, word) in program.code.iter().copied().enumerate() {
         vm.make_user(USER_ID)
-            .write_priv(0, CODE_START + offset as u16, word);
+            .proc
+            .write_priv(CODE_START + offset as u16, word);
     }
     vm.user_restart(USER_ID);
     vm.user_run(USER_ID);
 
     vm.tick(1);
-    let executing_instruction = current_instruction_address(&vm);
+    let executing_instruction = current_instruction_address(&mut vm);
 
     let user = vm.find_user(USER_ID).unwrap();
     assert_eq!(user.proc.ins_ptr.x, CODE_START + 1);
-    assert_eq!(user.proc.sleep_for, 0);
+    assert!(execution_delay(&mut vm) > 0);
     assert_eq!(executing_instruction, Some(CODE_START));
 
     vm.tick(1);
-    let executing_instruction = current_instruction_address(&vm);
+    let executing_instruction = current_instruction_address(&mut vm);
 
     let user = vm.find_user(USER_ID).unwrap();
     assert_eq!(user.proc.ins_ptr.x, CODE_START + 1);
-    assert!(user.proc.sleep_for > 0);
+    assert!(execution_delay(&mut vm) > 0);
     assert_eq!(executing_instruction, Some(CODE_START));
     assert_eq!(
         source_line_for_address(&program.source_map, executing_instruction.unwrap()),
