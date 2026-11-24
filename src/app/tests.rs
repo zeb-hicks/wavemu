@@ -111,6 +111,16 @@ fn tick_rate_must_be_within_supported_bounds() {
 }
 
 #[test]
+fn tick_rate_step_uses_the_most_significant_digit() {
+    assert_eq!(tick_rate_step(1000., StepAction::Increment), 1000.);
+    assert_eq!(tick_rate_step(1000., StepAction::Decrement), 100.);
+    assert_eq!(tick_rate_step(3000., StepAction::Increment), 1000.);
+    assert_eq!(tick_rate_step(3000., StepAction::Decrement), 1000.);
+    assert_eq!(tick_rate_step(100., StepAction::Decrement), 10.);
+    assert_eq!(tick_rate_step(9., StepAction::Increment), 1.);
+}
+
+#[test]
 fn jump_gutter_reserves_four_lanes_before_expanding() {
     let minimum_width = f32::from(jump_gutter_width(0));
 

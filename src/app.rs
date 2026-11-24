@@ -1,5 +1,6 @@
 use std::{collections::BTreeSet, rc::Rc, time::Duration};
 
+use gpui_kit::base::StepAction;
 use gpui_kit::base::input::{
     GutterClickEvent, GutterDecoration, GutterDecorationCollection, GutterDecorationShape,
     InputEvent, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle,
@@ -23,7 +24,6 @@ const SAMPLE: &str = include_str!("app/sample.w2s");
 const USER_ID: u64 = 0;
 const CODE_START: u16 = 0x0040;
 const DEFAULT_TICK_RATE: u32 = 1000;
-const TICK_RATE_STEP: u32 = 10;
 const MIN_TICK_RATE: u32 = 1;
 const MAX_TICK_RATE: u32 = 10_000;
 const MAX_TICKS_PER_UPDATE: usize = 256;
@@ -155,7 +155,7 @@ impl WaveApp {
         let tick_rate_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(DEFAULT_TICK_RATE.to_string())
-                .step(TICK_RATE_STEP as f64)
+                .step_by(|value, action, _| tick_rate_step(value, action))
                 .min(MIN_TICK_RATE as f64)
                 .max(MAX_TICK_RATE as f64)
                 .validate(|value, _| parse_tick_rate(value).is_some())
@@ -687,6 +687,20 @@ fn parse_tick_rate(value: &str) -> Option<u32> {
         .parse::<u32>()
         .ok()
         .filter(|rate| (MIN_TICK_RATE..=MAX_TICK_RATE).contains(rate))
+}
+
+fn tick_rate_step(value: f64, action: StepAction) -> f64 {
+    let value = (value as u32).clamp(MIN_TICK_RATE, MAX_TICK_RATE);
+    let mut place_value = 1;
+    while value >= place_value * 10 {
+        place_value *= 10;
+    }
+
+    if action == StepAction::Decrement && value / place_value == 1 {
+        f64::from(place_value) / 10.
+    } else {
+        f64::from(place_value)
+    }
 }
 
 fn jump_gutter_width(lane_count: usize) -> gpui_kit::Pixels {
