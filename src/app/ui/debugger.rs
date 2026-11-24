@@ -120,6 +120,7 @@ fn ship_panel(app: &mut WaveApp, palette: &Palette, cx: &mut Context<WaveApp>) -
         app.show_heading_visualization,
         app.show_thrust_vectors,
         app.show_radar_contacts,
+        app.show_primary_ship_identifier,
         palette,
         cx,
     ))
@@ -177,6 +178,7 @@ fn ship_hud(
     show_heading: bool,
     show_thrust: bool,
     show_radar: bool,
+    show_identification: bool,
     palette: &Palette,
     cx: &mut Context<WaveApp>,
 ) -> Div {
@@ -270,6 +272,24 @@ fn ship_hud(
                     ),
                     "legend-radar",
                     "Radar Contacts",
+                    palette,
+                ))
+                .child(with_tooltip(
+                    vector_legend(
+                        "IDENT",
+                        palette.accent_foreground,
+                        show_identification,
+                        palette,
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.show_primary_ship_identifier = !this.show_primary_ship_identifier;
+                            cx.notify();
+                        }),
+                    ),
+                    "legend-identification",
+                    "Identify My Ship",
                     palette,
                 )),
         )

@@ -124,6 +124,7 @@ pub(crate) struct WaveApp {
     show_heading_visualization: bool,
     show_thrust_vectors: bool,
     show_radar_contacts: bool,
+    show_primary_ship_identifier: bool,
     status: String,
 }
 
@@ -241,6 +242,7 @@ impl WaveApp {
             show_heading_visualization: true,
             show_thrust_vectors: true,
             show_radar_contacts: true,
+            show_primary_ship_identifier: true,
             status: "Edit the sample, then assemble and load it.".to_owned(),
         };
         populate_preview_users(&mut app.vm);

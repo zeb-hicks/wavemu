@@ -14,7 +14,8 @@ const PHYSICS_SPACE_BUFFER: f32 = 16.;
 const VISIBLE_SPACE_WIDTH: f32 = 1920.;
 const VISIBLE_SPACE_HEIGHT: f32 = 1080.;
 const GRAB_RADIUS_PIXELS: f32 = 32.;
-const HOVER_FEEDBACK_RADIUS_PIXELS: f32 = 24.;
+const PRIMARY_SHIP_BRACKET_HALF_EXTENT: f32 = 20.;
+const HOVER_BRACKET_HALF_EXTENT: f32 = 24.;
 
 #[derive(Clone)]
 struct ShipSnapshot {
@@ -70,6 +71,8 @@ pub(super) fn render(
     let fallback_ships = ships.clone();
     let drag_bounds = hover_bounds.clone();
     let hover_color = palette.accent_foreground;
+    let target_color = palette.accent_foreground;
+    let show_primary_ship_identifier = app.show_primary_ship_identifier;
 
     div()
         .flex()
@@ -117,6 +120,19 @@ pub(super) fn render(
                                     rgb565_overlay_color(ship.color),
                                 );
                             }
+                            if show_primary_ship_identifier
+                                && let Some(ship) = debugged_ship(&ships)
+                            {
+                                let center =
+                                    screen_position_for_physics((ship.pos_x, ship.pos_y), bounds);
+                                paint_ship_brackets(
+                                    window,
+                                    center,
+                                    scale,
+                                    PRIMARY_SHIP_BRACKET_HALF_EXTENT,
+                                    target_color,
+                                );
+                            }
                             let pointer = window.mouse_position();
                             let hovered_ship = if bounds.contains(&pointer) {
                                 ship_under_pointer(pointer, bounds, &ships)
@@ -129,27 +145,11 @@ pub(super) fn render(
                             {
                                 let center =
                                     screen_position_for_physics((ship.pos_x, ship.pos_y), bounds);
-                                let radius = px(HOVER_FEEDBACK_RADIUS_PIXELS * scale);
-                                let radii = point(radius, radius);
-                                let mut path = PathBuilder::stroke(px(1.5));
-                                path.move_to(point(center.x - radius, center.y));
-                                path.arc_to(
-                                    radii,
-                                    px(0.),
-                                    false,
-                                    true,
-                                    point(center.x + radius, center.y),
-                                );
-                                path.arc_to(
-                                    radii,
-                                    px(0.),
-                                    false,
-                                    true,
-                                    point(center.x - radius, center.y),
-                                );
-                                window.paint_path(
-                                    path.build()
-                                        .expect("ship hover circle path should be valid"),
+                                paint_ship_brackets(
+                                    window,
+                                    center,
+                                    scale,
+                                    HOVER_BRACKET_HALF_EXTENT,
                                     hover_color,
                                 );
                             }
@@ -327,6 +327,45 @@ fn ship_under_pointer(
         .map(|(ship, _)| (ship.user_id, (ship.pos_x, ship.pos_y)))
 }
 
+fn debugged_ship(ships: &[ShipSnapshot]) -> Option<&ShipSnapshot> {
+    ships
+        .iter()
+        .find(|ship| ship.user_id == crate::app::USER_ID)
+}
+
+fn paint_ship_brackets(
+    window: &mut Window,
+    center: Point<Pixels>,
+    scale: f32,
+    half_extent_pixels: f32,
+    color: gpui_kit::Hsla,
+) {
+    let half_extent = px(half_extent_pixels * scale);
+    let corner_length = px(half_extent_pixels * 0.4 * scale);
+    let left = center.x - half_extent;
+    let right = center.x + half_extent;
+    let top = center.y - half_extent;
+    let bottom = center.y + half_extent;
+    let mut path = PathBuilder::stroke(px(1.5 * scale));
+    for (start, end) in [
+        (point(left, top + corner_length), point(left, top)),
+        (point(left, top), point(left + corner_length, top)),
+        (point(right - corner_length, top), point(right, top)),
+        (point(right, top), point(right, top + corner_length)),
+        (point(right, bottom - corner_length), point(right, bottom)),
+        (point(right, bottom), point(right - corner_length, bottom)),
+        (point(left + corner_length, bottom), point(left, bottom)),
+        (point(left, bottom), point(left, bottom - corner_length)),
+    ] {
+        path.move_to(start);
+        path.line_to(end);
+    }
+    window.paint_path(
+        path.build().expect("ship bracket path should be valid"),
+        color,
+    );
+}
+
 fn visible_space_fraction(position: f32, visible_extent: f32) -> f32 {
     (position - PHYSICS_SPACE_BUFFER) / visible_extent
 }
@@ -348,9 +387,34 @@ mod tests {
     use gpui_kit::{Bounds, Hsla, point, px, rgb, size};
 
     use super::{
-        ShipSnapshot, canvas_scale, physics_position, rgb565_overlay_color,
+        ShipSnapshot, canvas_scale, debugged_ship, physics_position, rgb565_overlay_color,
         screen_position_for_physics, ship_under_pointer, visible_space_fraction,
     };
+
+    #[test]
+    fn debugged_ship_selects_the_ui_core() {
+        let ships = [
+            ShipSnapshot {
+                user_id: crate::app::USER_ID + 1,
+                pos_x: 10.,
+                pos_y: 20.,
+                heading: 0.,
+                color: 0xffff,
+            },
+            ShipSnapshot {
+                user_id: crate::app::USER_ID,
+                pos_x: 30.,
+                pos_y: 40.,
+                heading: 0.,
+                color: 0xffff,
+            },
+        ];
+
+        assert_eq!(
+            debugged_ship(&ships).map(|ship| ship.user_id),
+            Some(crate::app::USER_ID)
+        );
+    }
 
     #[test]
     fn ship_scale_matches_preview_to_physics_space_ratio() {
