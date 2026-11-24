@@ -1,23 +1,75 @@
-use gpui_kit::{PathBuilder, canvas, div, point, prelude::*, px, relative, rgb};
+use std::{cell::RefCell, rc::Rc};
 
-use crate::app::{WaveApp, theme::Palette};
+use gpui_kit::{
+    Bounds, Context, DragMoveEvent, Empty, IntoElement, MouseButton, MouseDownEvent,
+    MouseMoveEvent, PathBuilder, Pixels, Point, Render, Window, canvas, div, point, prelude::*, px,
+    relative, rgb,
+};
+
+use crate::app::{ActiveOverlayGrab, WaveApp, move_grabbed_ship, theme::Palette};
 
 const SHIP_LENGTH: f32 = 24.;
 const SHIP_WIDTH: f32 = 14.;
 const PHYSICS_SPACE_BUFFER: f32 = 16.;
 const VISIBLE_SPACE_WIDTH: f32 = 1920.;
 const VISIBLE_SPACE_HEIGHT: f32 = 1080.;
+const GRAB_RADIUS_PIXELS: f32 = 32.;
+const HOVER_FEEDBACK_RADIUS_PIXELS: f32 = 24.;
 
-pub(super) fn render(app: &mut WaveApp, palette: &Palette) -> impl IntoElement {
+#[derive(Clone)]
+struct ShipSnapshot {
+    user_id: u64,
+    pos_x: f32,
+    pos_y: f32,
+    heading: f32,
+    color: u16,
+}
+
+#[derive(Clone, Copy)]
+struct DragStart {
+    pointer: Point<Pixels>,
+    ship: Option<(u64, (f32, f32))>,
+}
+
+#[derive(Clone)]
+struct OverlayDrag {
+    start: Rc<RefCell<Option<DragStart>>>,
+}
+
+impl Render for OverlayDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
+}
+
+pub(super) fn render(
+    app: &mut WaveApp,
+    palette: &Palette,
+    cx: &mut Context<WaveApp>,
+) -> impl IntoElement {
     let mut ships = Vec::new();
-    app.vm.users_apply(|user, _| {
-        ships.push((
-            user.ship.phy.pos.x,
-            user.ship.phy.pos.y,
-            user.ship.phy.heading * std::f32::consts::TAU,
-            user.ship.flight.color,
-        ));
+    app.vm.users_apply(|user, user_id| {
+        ships.push(ShipSnapshot {
+            user_id,
+            pos_x: user.ship.phy.pos.x,
+            pos_y: user.ship.phy.pos.y,
+            heading: user.ship.phy.heading * std::f32::consts::TAU,
+            color: user.ship.flight.color,
+        });
     });
+    let drag = OverlayDrag {
+        start: Rc::new(RefCell::new(None)),
+    };
+    let press_drag = drag.clone();
+    let hover_bounds = Rc::new(RefCell::new(None));
+    let paint_bounds = hover_bounds.clone();
+    let hover_ships = ships.clone();
+    let press_bounds = hover_bounds.clone();
+    let press_ships = ships.clone();
+    let fallback_bounds = hover_bounds.clone();
+    let fallback_ships = ships.clone();
+    let drag_bounds = hover_bounds.clone();
+    let hover_color = palette.accent_foreground;
 
     div()
         .flex()
@@ -35,17 +87,13 @@ pub(super) fn render(app: &mut WaveApp, palette: &Palette) -> impl IntoElement {
                 .bg(palette.background)
                 .child(
                     canvas(
-                        |_, _, _| {},
+                        move |bounds, _, _| *paint_bounds.borrow_mut() = Some(bounds),
                         move |bounds, _, window, _| {
                             let scale = canvas_scale(f32::from(bounds.size.width));
-                            for (pos_x, pos_y, heading, color) in ships {
-                                let center_x = bounds.origin.x
-                                    + px(f32::from(bounds.size.width)
-                                        * visible_space_fraction(pos_x, VISIBLE_SPACE_WIDTH));
-                                let center_y = bounds.origin.y
-                                    + px(f32::from(bounds.size.height)
-                                        * visible_space_fraction(pos_y, VISIBLE_SPACE_HEIGHT));
-                                let (sin, cos) = heading.sin_cos();
+                            for ship in &ships {
+                                let center =
+                                    screen_position_for_physics((ship.pos_x, ship.pos_y), bounds);
+                                let (sin, cos) = ship.heading.sin_cos();
                                 let half_width = SHIP_WIDTH * scale / 2.;
                                 let half_length = SHIP_LENGTH * scale / 2.;
                                 let vertices = [
@@ -55,8 +103,8 @@ pub(super) fn render(app: &mut WaveApp, palette: &Palette) -> impl IntoElement {
                                 ];
                                 let points = vertices.map(|(x, y)| {
                                     point(
-                                        center_x + px(x * cos - y * sin),
-                                        center_y + px(x * sin + y * cos),
+                                        center.x + px(x * cos - y * sin),
+                                        center.y + px(x * sin + y * cos),
                                     )
                                 });
                                 let mut path = PathBuilder::fill();
@@ -66,14 +114,217 @@ pub(super) fn render(app: &mut WaveApp, palette: &Palette) -> impl IntoElement {
                                 path.line_to(points[0]);
                                 window.paint_path(
                                     path.build().expect("ship triangle path should be valid"),
-                                    rgb565_overlay_color(color),
+                                    rgb565_overlay_color(ship.color),
+                                );
+                            }
+                            let pointer = window.mouse_position();
+                            let hovered_ship = if bounds.contains(&pointer) {
+                                ship_under_pointer(pointer, bounds, &ships)
+                                    .map(|(user_id, _)| user_id)
+                            } else {
+                                None
+                            };
+                            if let Some(ship) =
+                                ships.iter().find(|ship| Some(ship.user_id) == hovered_ship)
+                            {
+                                let center =
+                                    screen_position_for_physics((ship.pos_x, ship.pos_y), bounds);
+                                let radius = px(HOVER_FEEDBACK_RADIUS_PIXELS * scale);
+                                let radii = point(radius, radius);
+                                let mut path = PathBuilder::stroke(px(1.5));
+                                path.move_to(point(center.x - radius, center.y));
+                                path.arc_to(
+                                    radii,
+                                    px(0.),
+                                    false,
+                                    true,
+                                    point(center.x + radius, center.y),
+                                );
+                                path.arc_to(
+                                    radii,
+                                    px(0.),
+                                    false,
+                                    true,
+                                    point(center.x - radius, center.y),
+                                );
+                                window.paint_path(
+                                    path.build()
+                                        .expect("ship hover circle path should be valid"),
+                                    hover_color,
                                 );
                             }
                         },
                     )
                     .size_full(),
+                )
+                .id("stream-overlay-canvas")
+                .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                    let Some(bounds) = *hover_bounds.borrow() else {
+                        return;
+                    };
+                    if event.pressed_button == Some(MouseButton::Left)
+                        && let Some(pointer_position) = physics_position(event.position, bounds)
+                        && let Some(grab) = this.overlay_grab.as_mut()
+                    {
+                        if move_grabbed_ship(&mut this.vm, grab, pointer_position) {
+                            cx.notify();
+                        } else {
+                            this.release_overlay_grab();
+                            cx.notify();
+                        }
+                    }
+                    let hovered_ship = ship_under_pointer(event.position, bounds, &hover_ships)
+                        .map(|(user_id, _)| user_id);
+                    if this.hovered_ship != hovered_ship {
+                        this.hovered_ship = hovered_ship;
+                        cx.notify();
+                    }
+                }))
+                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                    if !hovered && this.hovered_ship.take().is_some() {
+                        cx.notify();
+                    }
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        if this.overlay_grab.is_some() {
+                            this.release_overlay_grab();
+                        }
+                        let bounds = *press_bounds.borrow();
+                        let ship = bounds.and_then(|bounds| {
+                            ship_under_pointer(event.position, bounds, &press_ships)
+                        });
+                        let start = DragStart {
+                            pointer: event.position,
+                            ship,
+                        };
+                        *press_drag.start.borrow_mut() = Some(start);
+                        if let (Some((user_id, ship_position)), Some(pointer_position)) = (
+                            ship,
+                            bounds.and_then(|bounds| physics_position(event.position, bounds)),
+                        ) {
+                            this.overlay_grab = Some(ActiveOverlayGrab::new(
+                                user_id,
+                                ship_position,
+                                pointer_position,
+                            ));
+                            this.start_overlay_spring_animation(cx);
+                            cx.notify();
+                        }
+                    }),
+                )
+                .on_drag(drag, move |drag, start_pointer, _, cx| {
+                    if drag.start.borrow().is_none() {
+                        let ship = (*fallback_bounds.borrow()).and_then(|bounds| {
+                            ship_under_pointer(start_pointer, bounds, &fallback_ships)
+                        });
+                        *drag.start.borrow_mut() = Some(DragStart {
+                            pointer: start_pointer,
+                            ship,
+                        });
+                    }
+                    cx.new(|_| drag.clone())
+                })
+                .on_drag_move(cx.listener(
+                    move |this, event: &DragMoveEvent<OverlayDrag>, _, cx| {
+                        let drag = event.drag(cx).clone();
+                        let Some(start) = *drag.start.borrow() else {
+                            return;
+                        };
+                        let Some(bounds) = *drag_bounds.borrow() else {
+                            return;
+                        };
+                        let Some(pointer_position) = physics_position(event.event.position, bounds)
+                        else {
+                            return;
+                        };
+
+                        if this.overlay_grab.is_none() {
+                            let Some((user_id, ship_position)) = start.ship else {
+                                return;
+                            };
+                            let Some(start_world) = physics_position(start.pointer, bounds) else {
+                                return;
+                            };
+                            this.overlay_grab =
+                                Some(ActiveOverlayGrab::new(user_id, ship_position, start_world));
+                            this.start_overlay_spring_animation(cx);
+                        }
+
+                        let Some(grab) = this.overlay_grab.as_mut() else {
+                            return;
+                        };
+                        if move_grabbed_ship(&mut this.vm, grab, pointer_position) {
+                            cx.notify();
+                        } else {
+                            this.overlay_grab = None;
+                        }
+                    },
+                ))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.release_overlay_grab();
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_up_out(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.release_overlay_grab();
+                        cx.notify();
+                    }),
                 ),
         )
+}
+
+fn screen_position_for_physics(position: (f32, f32), bounds: Bounds<Pixels>) -> Point<Pixels> {
+    point(
+        bounds.origin.x
+            + px(f32::from(bounds.size.width)
+                * visible_space_fraction(position.0, VISIBLE_SPACE_WIDTH)),
+        bounds.origin.y
+            + px(f32::from(bounds.size.height)
+                * visible_space_fraction(position.1, VISIBLE_SPACE_HEIGHT)),
+    )
+}
+
+fn physics_position(position: Point<Pixels>, bounds: Bounds<Pixels>) -> Option<(f32, f32)> {
+    let width = f32::from(bounds.size.width);
+    let height = f32::from(bounds.size.height);
+    if width <= 0. || height <= 0. {
+        return None;
+    }
+
+    Some((
+        PHYSICS_SPACE_BUFFER
+            + f32::from(position.x - bounds.origin.x) / width * VISIBLE_SPACE_WIDTH,
+        PHYSICS_SPACE_BUFFER
+            + f32::from(position.y - bounds.origin.y) / height * VISIBLE_SPACE_HEIGHT,
+    ))
+}
+
+fn ship_under_pointer(
+    position: Point<Pixels>,
+    bounds: Bounds<Pixels>,
+    ships: &[ShipSnapshot],
+) -> Option<(u64, (f32, f32))> {
+    if f32::from(bounds.size.width) <= 0. || f32::from(bounds.size.height) <= 0. {
+        return None;
+    }
+
+    ships
+        .iter()
+        .rev()
+        .filter_map(|ship| {
+            let center = screen_position_for_physics((ship.pos_x, ship.pos_y), bounds);
+            let distance = f32::from(position.x - center.x).hypot(f32::from(position.y - center.y));
+
+            (distance <= GRAB_RADIUS_PIXELS).then_some((ship, distance))
+        })
+        .min_by(|(_, distance_a), (_, distance_b)| distance_a.total_cmp(distance_b))
+        .map(|(ship, _)| (ship.user_id, (ship.pos_x, ship.pos_y)))
 }
 
 fn visible_space_fraction(position: f32, visible_extent: f32) -> f32 {
@@ -94,9 +345,12 @@ fn rgb565_overlay_color(value: u16) -> gpui_kit::Hsla {
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::{Hsla, rgb};
+    use gpui_kit::{Bounds, Hsla, point, px, rgb, size};
 
-    use super::{canvas_scale, rgb565_overlay_color, visible_space_fraction};
+    use super::{
+        ShipSnapshot, canvas_scale, physics_position, rgb565_overlay_color,
+        screen_position_for_physics, ship_under_pointer, visible_space_fraction,
+    };
 
     #[test]
     fn ship_scale_matches_preview_to_physics_space_ratio() {
@@ -119,5 +373,73 @@ mod tests {
         assert_eq!(rgb565_overlay_color(0xf800), Hsla::from(rgb(0xf70000)));
         assert_eq!(rgb565_overlay_color(0x07e0), Hsla::from(rgb(0x00fb00)));
         assert_eq!(rgb565_overlay_color(0x001f), Hsla::from(rgb(0x0000f7)));
+    }
+
+    #[test]
+    fn pointer_coordinates_map_through_the_preview_bounds() {
+        let bounds = Bounds {
+            origin: point(px(10.), px(20.)),
+            size: size(px(1920.), px(1080.)),
+        };
+
+        let screen_position = screen_position_for_physics((976., 556.), bounds);
+        assert_eq!(screen_position, point(px(970.), px(560.)));
+        assert_eq!(
+            physics_position(screen_position, bounds),
+            Some((976., 556.))
+        );
+    }
+
+    #[test]
+    fn ship_hit_testing_uses_the_32_pixel_grab_radius() {
+        let bounds = Bounds {
+            origin: point(px(10.), px(20.)),
+            size: size(px(1920.), px(1080.)),
+        };
+        let ships = [ShipSnapshot {
+            user_id: 7,
+            pos_x: 976.,
+            pos_y: 556.,
+            heading: 0.,
+            color: 0xffff,
+        }];
+
+        assert_eq!(
+            ship_under_pointer(point(px(970.), px(528.)), bounds, &ships),
+            Some((7, (976., 556.)))
+        );
+        assert_eq!(
+            ship_under_pointer(point(px(970.), px(527.)), bounds, &ships),
+            None
+        );
+    }
+
+    #[test]
+    fn ship_hit_testing_selects_the_nearest_candidate() {
+        let bounds = Bounds {
+            origin: point(px(10.), px(20.)),
+            size: size(px(1920.), px(1080.)),
+        };
+        let ships = [
+            ShipSnapshot {
+                user_id: 7,
+                pos_x: 976.,
+                pos_y: 556.,
+                heading: 0.,
+                color: 0xffff,
+            },
+            ShipSnapshot {
+                user_id: 8,
+                pos_x: 996.,
+                pos_y: 556.,
+                heading: 0.,
+                color: 0xffff,
+            },
+        ];
+
+        assert_eq!(
+            ship_under_pointer(point(px(975.), px(560.)), bounds, &ships),
+            Some((7, (976., 556.)))
+        );
     }
 }

@@ -32,6 +32,11 @@ const DEFAULT_TICK_RATE: u32 = 1000;
 const MIN_TICK_RATE: u32 = 1;
 const MAX_TICK_RATE: u32 = 10_000;
 const MAX_TICKS_PER_UPDATE: usize = 256;
+const MAX_GRAB_SPEED: f32 = 1024.;
+const OVERLAY_SPRING_STIFFNESS: f32 = 120.;
+const OVERLAY_SPRING_DAMPING: f32 = 22.;
+const MAX_OVERLAY_SPRING_ACCELERATION: f32 = 8192.;
+const MAX_OVERLAY_SPRING_STEP: f32 = 0.05;
 const PREVIEW_USER_COUNT: u64 = 16;
 const PREVIEW_USER_COLORS: [u32; 16] = [
     0xff6b6b, 0xffa94d, 0xffd43b, 0xa9e34b, 0x69db7c, 0x38d9a9, 0x3bc9db, 0x4dabf7, 0x748ffc,
@@ -57,6 +62,26 @@ enum VmRunState {
 enum CodeView {
     Code,
     StreamOverlay,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ActiveOverlayGrab {
+    user_id: u64,
+    offset: (f32, f32),
+    position: (f32, f32),
+}
+
+impl ActiveOverlayGrab {
+    fn new(user_id: u64, ship_position: (f32, f32), pointer_position: (f32, f32)) -> Self {
+        Self {
+            user_id,
+            offset: (
+                ship_position.0 - pointer_position.0,
+                ship_position.1 - pointer_position.1,
+            ),
+            position: ship_position,
+        }
+    }
 }
 
 impl VmRunState {
@@ -91,6 +116,9 @@ pub(crate) struct WaveApp {
     code_view: CodeView,
     run_generation: u64,
     compile_generation: u64,
+    overlay_grab: Option<ActiveOverlayGrab>,
+    overlay_spring_generation: u64,
+    hovered_ship: Option<u64>,
     status: String,
 }
 
@@ -201,6 +229,9 @@ impl WaveApp {
             code_view: CodeView::Code,
             run_generation: 0,
             compile_generation: 0,
+            overlay_grab: None,
+            overlay_spring_generation: 0,
+            hovered_ship: None,
             status: "Edit the sample, then assemble and load it.".to_owned(),
         };
         populate_preview_users(&mut app.vm);
@@ -529,6 +560,7 @@ impl WaveApp {
 
     fn load_program(&mut self, program: &AssembledProgram, source: &str) {
         self.cancel_run();
+        self.release_overlay_grab();
         self.executing_instruction = None;
         self.vm.user_reset(USER_ID);
         for (address, word) in program.memory.iter().copied().enumerate() {
@@ -666,9 +698,11 @@ impl WaveApp {
                             cx.notify();
                             return false;
                         }
+                    } else if this.overlay_grab.is_some() {
+                        this.tick_vm(0);
                     }
 
-                    if rate_changed || ticks_to_run > 0 {
+                    if rate_changed || ticks_to_run > 0 || this.overlay_grab.is_some() {
                         if ticks_to_run > 0 {
                             this.update_execution_line(cx);
                         }
@@ -722,7 +756,54 @@ impl WaveApp {
 
     fn tick_vm(&mut self, tick_count: usize) {
         self.vm.tick(tick_count);
+        if let Some(grab) = self.overlay_grab {
+            apply_overlay_spring(&mut self.vm, &grab);
+        }
         self.executing_instruction = current_instruction_address(&mut self.vm);
+    }
+
+    fn release_overlay_grab(&mut self) {
+        if let Some(grab) = self.overlay_grab.take() {
+            self.overlay_spring_generation = self.overlay_spring_generation.wrapping_add(1);
+            release_grabbed_ship(&mut self.vm, &grab);
+        }
+    }
+
+    fn start_overlay_spring_animation(&mut self, cx: &mut Context<Self>) {
+        self.overlay_spring_generation = self.overlay_spring_generation.wrapping_add(1);
+        let generation = self.overlay_spring_generation;
+        cx.spawn(async move |this, cx| {
+            let mut last_update = cx.background_executor().now();
+            loop {
+                cx.background_executor().timer(RUN_UPDATE_INTERVAL).await;
+                let now = cx.background_executor().now();
+                let elapsed = now
+                    .duration_since(last_update)
+                    .as_secs_f32()
+                    .min(MAX_OVERLAY_SPRING_STEP);
+                last_update = now;
+
+                let Some(entity) = this.upgrade() else {
+                    break;
+                };
+                let keep_running = entity.update(cx, |this, cx| {
+                    if this.overlay_spring_generation != generation || this.overlay_grab.is_none() {
+                        return false;
+                    }
+                    if this.run_state != VmRunState::Running
+                        && let Some(grab) = this.overlay_grab
+                    {
+                        step_overlay_spring(&mut this.vm, &grab, elapsed);
+                        cx.notify();
+                    }
+                    true
+                });
+                if !keep_running {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn execution_delay(&mut self) -> u32 {
@@ -824,6 +905,102 @@ fn populate_preview_users(vm: &mut SimulationVM) {
         user.user_color_loaded = true;
         user.ship.set_color(color);
     }
+}
+
+fn move_grabbed_ship(
+    vm: &mut SimulationVM,
+    grab: &mut ActiveOverlayGrab,
+    pointer_position: (f32, f32),
+) -> bool {
+    if vm.find_user(grab.user_id).is_none() {
+        return false;
+    }
+    grab.position = (
+        pointer_position.0 + grab.offset.0,
+        pointer_position.1 + grab.offset.1,
+    );
+    true
+}
+
+fn apply_overlay_spring(vm: &mut SimulationVM, grab: &ActiveOverlayGrab) {
+    let Some(user) = vm.find_user_mut(grab.user_id) else {
+        return;
+    };
+    let phy = &mut user.ship.phy;
+    let spring = overlay_spring_acceleration(
+        (phy.pos.x, phy.pos.y),
+        grab.position,
+        (phy.vel.x, phy.vel.y),
+    );
+    phy.accel.x += spring.0;
+    phy.accel.y += spring.1;
+}
+
+fn step_overlay_spring(vm: &mut SimulationVM, grab: &ActiveOverlayGrab, elapsed_seconds: f32) {
+    if elapsed_seconds <= 0. || !elapsed_seconds.is_finite() {
+        return;
+    }
+    let elapsed_seconds = elapsed_seconds.min(MAX_OVERLAY_SPRING_STEP);
+
+    let Some(user) = vm.find_user_mut(grab.user_id) else {
+        return;
+    };
+    let phy = &mut user.ship.phy;
+    let acceleration = overlay_spring_acceleration(
+        (phy.pos.x, phy.pos.y),
+        grab.position,
+        (phy.vel.x, phy.vel.y),
+    );
+    phy.pos.x += phy.vel.x * elapsed_seconds + acceleration.0 * elapsed_seconds.powi(2);
+    phy.pos.y += phy.vel.y * elapsed_seconds + acceleration.1 * elapsed_seconds.powi(2);
+    (phy.vel.x, phy.vel.y) = limit_vector(
+        phy.vel.x + acceleration.0 * elapsed_seconds,
+        phy.vel.y + acceleration.1 * elapsed_seconds,
+        MAX_GRAB_SPEED,
+    );
+    phy.accel.x = acceleration.0;
+    phy.accel.y = acceleration.1;
+}
+
+fn release_grabbed_ship(vm: &mut SimulationVM, grab: &ActiveOverlayGrab) {
+    if let Some(user) = vm.find_user_mut(grab.user_id) {
+        user.ship.phy.accel.x = 0.;
+        user.ship.phy.accel.y = 0.;
+    }
+}
+
+fn overlay_spring_acceleration(
+    position: (f32, f32),
+    target: (f32, f32),
+    velocity: (f32, f32),
+) -> (f32, f32) {
+    if !position.0.is_finite()
+        || !position.1.is_finite()
+        || !target.0.is_finite()
+        || !target.1.is_finite()
+        || !velocity.0.is_finite()
+        || !velocity.1.is_finite()
+    {
+        return (0., 0.);
+    }
+
+    limit_vector(
+        (target.0 - position.0) * OVERLAY_SPRING_STIFFNESS - velocity.0 * OVERLAY_SPRING_DAMPING,
+        (target.1 - position.1) * OVERLAY_SPRING_STIFFNESS - velocity.1 * OVERLAY_SPRING_DAMPING,
+        MAX_OVERLAY_SPRING_ACCELERATION,
+    )
+}
+
+fn limit_vector(x: f32, y: f32, max_length: f32) -> (f32, f32) {
+    let length = x.hypot(y);
+    if !length.is_finite() {
+        return (0., 0.);
+    }
+    if length > max_length {
+        let scale = max_length / length;
+        return (x * scale, y * scale);
+    }
+    (x, y)
 }
 
 fn current_instruction_address(vm: &mut SimulationVM) -> Option<u16> {

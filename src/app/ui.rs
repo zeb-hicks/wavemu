@@ -114,6 +114,8 @@ impl Render for WaveApp {
                                         Tab::new("code-view-code")
                                             .selected(self.code_view == super::CodeView::Code)
                                             .on_click(cx.listener(|this, _, _, cx| {
+                                                this.release_overlay_grab();
+                                                this.hovered_ship = None;
                                                 this.code_view = super::CodeView::Code;
                                                 cx.notify();
                                             }))
@@ -144,6 +146,7 @@ impl Render for WaveApp {
                                                 self.code_view == super::CodeView::StreamOverlay,
                                             )
                                             .on_click(cx.listener(|this, _, _, cx| {
+                                                this.release_overlay_grab();
                                                 this.code_view = super::CodeView::StreamOverlay;
                                                 cx.notify();
                                             }))
@@ -189,7 +192,7 @@ impl Render for WaveApp {
                                     })
                                     .when(
                                         self.code_view == super::CodeView::StreamOverlay,
-                                        |this| this.child(overlay::render(self, &palette)),
+                                        |this| this.child(overlay::render(self, &palette, cx)),
                                     ),
                             )
                             .child(label(&status, false, &palette)),

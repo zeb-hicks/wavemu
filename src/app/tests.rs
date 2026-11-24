@@ -18,6 +18,46 @@ fn preview_users_spawn_with_randomized_ship_motion() {
 }
 
 #[test]
+fn spring_drag_pulls_the_ship_and_release_preserves_its_momentum() {
+    let mut vm = SimulationVM::new();
+    let user = vm.make_user(7);
+    user.ship.phy.pos.x = 100.;
+    user.ship.phy.pos.y = 80.;
+    let mut grab = ActiveOverlayGrab::new(7, (100., 80.), (10., 20.));
+
+    assert!(move_grabbed_ship(&mut vm, &mut grab, (60., 45.)));
+    let user = vm.find_user(7).unwrap();
+    assert_eq!((user.ship.phy.pos.x, user.ship.phy.pos.y), (100., 80.));
+    assert_eq!(grab.position, (150., 105.));
+
+    apply_overlay_spring(&mut vm, &grab);
+    let user = vm.find_user(7).unwrap();
+    assert!(user.ship.phy.accel.x > 0.);
+    assert!(user.ship.phy.accel.y > 0.);
+
+    step_overlay_spring(&mut vm, &grab, 0.018);
+    let user = vm.find_user(7).unwrap();
+    assert!(user.ship.phy.pos.x > 100. && user.ship.phy.pos.x < grab.position.0);
+    assert!(user.ship.phy.pos.y > 80. && user.ship.phy.pos.y < grab.position.1);
+    let velocity = (user.ship.phy.vel.x, user.ship.phy.vel.y);
+    assert!(velocity.0 > 0. && velocity.1 > 0.);
+
+    release_grabbed_ship(&mut vm, &grab);
+    let user = vm.find_user(7).unwrap();
+    assert_eq!((user.ship.phy.vel.x, user.ship.phy.vel.y), velocity);
+    assert_eq!((user.ship.phy.accel.x, user.ship.phy.accel.y), (0., 0.));
+}
+
+#[test]
+fn spring_force_damps_velocity_toward_the_cursor() {
+    let from_rest = overlay_spring_acceleration((0., 0.), (10., 0.), (0., 0.));
+    let moving_toward_target = overlay_spring_acceleration((0., 0.), (10., 0.), (10., 0.));
+
+    assert_eq!(from_rest, (1200., 0.));
+    assert_eq!(moving_toward_target, (980., 0.));
+}
+
+#[test]
 fn assembles_upstream_syntax_and_memory_section() {
     let program =
         assemble(".memory\n000b 0005\n.code\nmov r0, c6\nadd.w r0, r0, c6\nhalt\n").unwrap();
