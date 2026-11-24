@@ -2117,9 +2117,12 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                     DecorationRows::Lines { rows, .. } => rows,
                     DecorationRows::Boundary(row) => row..row.saturating_add(1),
                 };
-                layout
-                    .line_number_pills
-                    .extend(rows.map(|row| LineNumberPill { row, color }));
+                layout.line_number_pills.extend(rows.filter_map(|row| {
+                    Some(LineNumberPill {
+                        row: row.checked_sub(last_layout.anchor_display_row)?,
+                        color,
+                    })
+                }));
                 continue;
             }
             if decoration.shape() == GutterDecorationShape::LineNumberIndicator {
@@ -2130,13 +2133,13 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 let text = decoration
                     .line_number_text()
                     .map(|(text, color)| (text.to_owned(), color));
-                layout
-                    .line_number_indicators
-                    .extend(rows.map(|row| LineNumberIndicator {
-                        row,
+                layout.line_number_indicators.extend(rows.filter_map(|row| {
+                    Some(LineNumberIndicator {
+                        row: row.checked_sub(last_layout.anchor_display_row)?,
                         color,
                         text: text.clone(),
-                    }));
+                    })
+                }));
                 continue;
             }
             if let Some(text) = decoration.label() {
@@ -7226,6 +7229,46 @@ mod tests {
                     .any(|quad| quad.background == gpui::blue().into()),
                 "the indicator is drawn as a path, not a rectangle quad"
             );
+        });
+    }
+
+    #[gpui::test]
+    fn line_number_indicator_tracks_its_row_after_scrolling(cx: &mut TestAppContext) {
+        let text = "x\n".repeat(100);
+        let (editor, window) = decoration_editor(cx, &text, false);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, cx| {
+            editor.update(cx, |state, cx| {
+                state.set_gutter_decorations_width(px(0.), cx);
+                state.create_gutter_decorations_collection(
+                    vec![
+                        GutterDecoration::new(80..82)
+                            .with_shape(GutterDecorationShape::LineNumberIndicator),
+                    ],
+                    cx,
+                );
+            });
+            window.draw(cx).clear(cx);
+            editor.update(cx, |state, cx| {
+                let height = state.last_layout.as_ref().unwrap().line_height;
+                state.set_scroll_offset(point(px(0.), -height * 40.), cx);
+            });
+            window.draw(cx).clear(cx);
+
+            let state = editor.read(cx);
+            let layout = state.last_layout.as_ref().unwrap();
+            assert_eq!(layout.anchor_display_row, 40);
+            let bounds = state.input_bounds;
+            let gutter = TextElement::new(editor.clone()).layout_gutter_decorations(
+                bounds.origin.x,
+                &bounds,
+                &bounds,
+                layout,
+                None,
+                cx,
+            );
+            assert_eq!(gutter.line_number_indicators.len(), 1);
+            assert_eq!(gutter.line_number_indicators[0].row, 0);
         });
     }
 
