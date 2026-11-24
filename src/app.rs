@@ -32,11 +32,12 @@ const DEFAULT_TICK_RATE: u32 = 10_000;
 const MIN_TICK_RATE: u32 = 1;
 const MAX_TICK_RATE: u32 = 100_000;
 const MAX_TICKS_PER_UPDATE: usize = 256;
-const MAX_GRAB_SPEED: f32 = 1024.;
-const OVERLAY_SPRING_STIFFNESS: f32 = 320.;
-const OVERLAY_SPRING_DAMPING: f32 = 12.;
+const MAX_GRAB_SPEED: f32 = 8192.;
+const OVERLAY_SPRING_STIFFNESS: f32 = 1024.;
+const OVERLAY_SPRING_DAMPING: f32 = 64.;
 const MAX_OVERLAY_SPRING_ACCELERATION: f32 = 8192.;
 const MAX_OVERLAY_SPRING_STEP: f32 = 0.15;
+const MAX_OVERLAY_SPRING_SUBSTEP: f32 = 1. / 120.;
 const RANDOM_USER_COUNT: u64 = 16;
 const RANDOM_USER_COLORS: [u32; 16] = [
     0xff6b6b, 0xffa94d, 0xffd43b, 0xa9e34b, 0x69db7c, 0x38d9a9, 0x3bc9db, 0x4dabf7, 0x748ffc,
@@ -946,20 +947,25 @@ fn step_overlay_spring(vm: &mut SimulationVM, grab: &ActiveOverlayGrab, elapsed_
         return;
     };
     let phy = &mut user.ship.phy;
-    let acceleration = overlay_spring_acceleration(
-        (phy.pos.x, phy.pos.y),
-        grab.position,
-        (phy.vel.x, phy.vel.y),
-    );
-    phy.pos.x += phy.vel.x * elapsed_seconds + acceleration.0 * elapsed_seconds.powi(2);
-    phy.pos.y += phy.vel.y * elapsed_seconds + acceleration.1 * elapsed_seconds.powi(2);
-    (phy.vel.x, phy.vel.y) = limit_vector(
-        phy.vel.x + acceleration.0 * elapsed_seconds,
-        phy.vel.y + acceleration.1 * elapsed_seconds,
-        MAX_GRAB_SPEED,
-    );
-    phy.accel.x = acceleration.0;
-    phy.accel.y = acceleration.1;
+    let substep_count = (elapsed_seconds / MAX_OVERLAY_SPRING_SUBSTEP).ceil() as usize;
+    let substep = elapsed_seconds / substep_count as f32;
+    let substep_squared = substep * substep;
+    for _ in 0..substep_count {
+        let acceleration = overlay_spring_acceleration(
+            (phy.pos.x, phy.pos.y),
+            grab.position,
+            (phy.vel.x, phy.vel.y),
+        );
+        phy.pos.x += phy.vel.x * substep + acceleration.0 * substep_squared;
+        phy.pos.y += phy.vel.y * substep + acceleration.1 * substep_squared;
+        (phy.vel.x, phy.vel.y) = limit_vector(
+            phy.vel.x + acceleration.0 * substep,
+            phy.vel.y + acceleration.1 * substep,
+            MAX_GRAB_SPEED,
+        );
+        phy.accel.x = acceleration.0;
+        phy.accel.y = acceleration.1;
+    }
 }
 
 fn release_grabbed_ship(vm: &mut SimulationVM, grab: &ActiveOverlayGrab) {

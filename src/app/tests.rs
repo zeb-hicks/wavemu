@@ -53,8 +53,62 @@ fn spring_force_damps_velocity_toward_the_cursor() {
     let from_rest = overlay_spring_acceleration((0., 0.), (10., 0.), (0., 0.));
     let moving_toward_target = overlay_spring_acceleration((0., 0.), (10., 0.), (10., 0.));
 
-    assert_eq!(from_rest, (1200., 0.));
-    assert_eq!(moving_toward_target, (980., 0.));
+    assert_eq!(from_rest, (3200., 0.));
+    assert_eq!(moving_toward_target, (3080., 0.));
+}
+
+#[test]
+fn spring_long_drag_stays_stable_during_a_delayed_frame() {
+    let target = (5000., 0.);
+    let mut delayed_vm = SimulationVM::new();
+    let delayed_user = delayed_vm.make_user(7);
+    delayed_user.ship.phy.pos.x = 0.;
+    delayed_user.ship.phy.pos.y = 0.;
+    delayed_user.ship.phy.vel.x = 0.;
+    delayed_user.ship.phy.vel.y = 0.;
+    let mut delayed_grab = ActiveOverlayGrab::new(7, (0., 0.), (0., 0.));
+    delayed_grab.position = target;
+    step_overlay_spring(&mut delayed_vm, &delayed_grab, 0.15);
+
+    let mut stepped_vm = SimulationVM::new();
+    let stepped_user = stepped_vm.make_user(7);
+    stepped_user.ship.phy.pos.x = 0.;
+    stepped_user.ship.phy.pos.y = 0.;
+    stepped_user.ship.phy.vel.x = 0.;
+    stepped_user.ship.phy.vel.y = 0.;
+    let mut stepped_grab = ActiveOverlayGrab::new(7, (0., 0.), (0., 0.));
+    stepped_grab.position = target;
+    for _ in 0..18 {
+        step_overlay_spring(&mut stepped_vm, &stepped_grab, 0.15 / 18.);
+    }
+
+    let delayed = &delayed_vm.find_user(7).unwrap().ship.phy;
+    let stepped = &stepped_vm.find_user(7).unwrap().ship.phy;
+    assert!(delayed.pos.x.is_finite() && delayed.vel.x.is_finite());
+    assert!(delayed.vel.length() <= MAX_GRAB_SPEED);
+    assert!((delayed.pos.x - stepped.pos.x).abs() < 0.001);
+    assert!((delayed.vel.x - stepped.vel.x).abs() < 0.001);
+}
+
+#[test]
+fn running_vm_spring_stays_bounded_at_long_extension() {
+    let mut vm = SimulationVM::new();
+    let user = vm.make_user(7);
+    user.ship.phy.pos.x = 0.;
+    user.ship.phy.pos.y = 0.;
+    user.ship.phy.vel.x = 0.;
+    user.ship.phy.vel.y = 0.;
+    let mut grab = ActiveOverlayGrab::new(7, (0., 0.), (0., 0.));
+    grab.position = (5000., 0.);
+
+    for _ in 0..60 {
+        vm.tick(256);
+        apply_overlay_spring(&mut vm, &grab);
+
+        let phy = &vm.find_user(7).unwrap().ship.phy;
+        assert!(phy.pos.x.is_finite() && phy.pos.y.is_finite());
+        assert!(phy.vel.length() <= MAX_GRAB_SPEED);
+    }
 }
 
 #[test]
