@@ -58,10 +58,11 @@ pub(super) fn vector_register(name: &str, values: [u16; 4], palette: &Palette) -
         .border_1()
         .border_color(palette.border)
         .rounded(palette.radius)
+        .h(px(20.))
         .overflow_hidden()
         .child(
             div()
-                .w(px(32.))
+                .w(px(24.))
                 .flex_shrink_0()
                 .px_1()
                 .py_1()
