@@ -27,6 +27,11 @@ const DEFAULT_TICK_RATE: u32 = 1000;
 const MIN_TICK_RATE: u32 = 1;
 const MAX_TICK_RATE: u32 = 10_000;
 const MAX_TICKS_PER_UPDATE: usize = 256;
+const PREVIEW_USER_COUNT: u64 = 16;
+const PREVIEW_USER_COLORS: [u32; 16] = [
+    0xff6b6b, 0xffa94d, 0xffd43b, 0xa9e34b, 0x69db7c, 0x38d9a9, 0x3bc9db, 0x4dabf7, 0x748ffc,
+    0x9775fa, 0xda77f2, 0xf783ac, 0xff8787, 0x66d9e8, 0x94d82d, 0xfcc419,
+];
 const RUN_UPDATE_INTERVAL: Duration = Duration::from_millis(16);
 const AUTO_COMPILE_DEBOUNCE: Duration = Duration::from_millis(500);
 const JUMP_LANE_SPACING: f32 = 8.;
@@ -41,6 +46,12 @@ enum VmRunState {
     Halted,
     Running,
     Breakpoint(u16),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CodeView {
+    Code,
+    StreamOverlay,
 }
 
 impl VmRunState {
@@ -71,6 +82,7 @@ pub(crate) struct WaveApp {
     pending_auto_program: Option<(AssembledProgram, String)>,
     loaded_source: Option<String>,
     run_state: VmRunState,
+    code_view: CodeView,
     run_generation: u64,
     compile_generation: u64,
     status: String,
@@ -179,10 +191,12 @@ impl WaveApp {
             pending_auto_program: None,
             loaded_source: None,
             run_state: VmRunState::Halted,
+            code_view: CodeView::Code,
             run_generation: 0,
             compile_generation: 0,
             status: "Edit the sample, then assemble and load it.".to_owned(),
         };
+        populate_preview_users(&mut app.vm);
         app.compile_and_load(cx);
         app
     }
@@ -642,6 +656,15 @@ impl WaveApp {
             self.execution_line_decorations.clear(cx);
             self.execution_gutter_decorations.clear(cx);
         }
+    }
+}
+
+fn populate_preview_users(vm: &mut SimulationVM) {
+    for (user_id, color) in (1..=PREVIEW_USER_COUNT).zip(PREVIEW_USER_COLORS) {
+        let user = vm.make_user(user_id);
+        user.user_color = color;
+        user.user_color_loaded = true;
+        user.ship.set_color(color);
     }
 }
 

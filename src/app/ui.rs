@@ -1,9 +1,11 @@
 mod components;
 mod debugger;
+mod overlay;
 
 use super::WaveApp;
 use super::theme::Palette;
 use components::{button, label, run_state_indicator, tick_rate_control};
+use gpui_kit::base::{Tab, Tabs};
 use gpui_kit::component::input::Editor;
 use gpui_kit::{Context, IntoElement, Render, Window, div, prelude::*, px, relative};
 
@@ -92,7 +94,73 @@ impl Render for WaveApp {
                             .flex_col()
                             .flex_1()
                             .gap_2()
-                            .child(label("PROGRAM.S", true, &palette))
+                            .child(
+                                Tabs::new("code-view-tabs")
+                                    .flex()
+                                    .gap_1()
+                                    .child(
+                                        Tab::new("code-view-code")
+                                            .selected(self.code_view == super::CodeView::Code)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.code_view = super::CodeView::Code;
+                                                cx.notify();
+                                            }))
+                                            .px_3()
+                                            .py_2()
+                                            .text_size(px(12.))
+                                            .text_color(
+                                                if self.code_view == super::CodeView::Code {
+                                                    palette.button_foreground
+                                                } else {
+                                                    palette.muted_foreground
+                                                },
+                                            )
+                                            .bg(if self.code_view == super::CodeView::Code {
+                                                palette.button
+                                            } else {
+                                                palette.surface
+                                            })
+                                            .border_1()
+                                            .border_color(palette.border)
+                                            .rounded(palette.radius)
+                                            .cursor_pointer()
+                                            .child("Code"),
+                                    )
+                                    .child(
+                                        Tab::new("code-view-stream-overlay")
+                                            .selected(
+                                                self.code_view == super::CodeView::StreamOverlay,
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.code_view = super::CodeView::StreamOverlay;
+                                                cx.notify();
+                                            }))
+                                            .px_3()
+                                            .py_2()
+                                            .text_size(px(12.))
+                                            .text_color(
+                                                if self.code_view == super::CodeView::StreamOverlay
+                                                {
+                                                    palette.button_foreground
+                                                } else {
+                                                    palette.muted_foreground
+                                                },
+                                            )
+                                            .bg(
+                                                if self.code_view == super::CodeView::StreamOverlay
+                                                {
+                                                    palette.button
+                                                } else {
+                                                    palette.surface
+                                                },
+                                            )
+                                            .border_1()
+                                            .border_color(palette.border)
+                                            .rounded(palette.radius)
+                                            .cursor_pointer()
+                                            .child("VM Stream Overlay"),
+                                    ),
+                            )
                             .child(
                                 div()
                                     .flex_1()
@@ -100,8 +168,16 @@ impl Render for WaveApp {
                                     .border_1()
                                     .border_color(palette.input_border)
                                     .rounded(palette.radius)
-                                    .child(
-                                        Editor::new(&self.editor).h(relative(1.)).bordered(false),
+                                    .when(self.code_view == super::CodeView::Code, |this| {
+                                        this.child(
+                                            Editor::new(&self.editor)
+                                                .h(relative(1.))
+                                                .bordered(false),
+                                        )
+                                    })
+                                    .when(
+                                        self.code_view == super::CodeView::StreamOverlay,
+                                        |this| this.child(overlay::render(self, &palette)),
                                     ),
                             )
                             .child(label(&status, false, &palette)),

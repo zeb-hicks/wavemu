@@ -3,6 +3,21 @@ use gpui_kit::base::input::Position;
 use waveasm::assemble;
 
 #[test]
+fn preview_users_spawn_with_randomized_ship_motion() {
+    let mut vm = SimulationVM::new();
+    populate_preview_users(&mut vm);
+
+    for user_id in 1..=PREVIEW_USER_COUNT {
+        let user = vm
+            .find_user(user_id)
+            .expect("every preview user should be initialized");
+        assert!(!user.proc.is_running);
+        assert!(user.ship.phy.vel.length() > 0.);
+    }
+    assert!(vm.find_user(USER_ID).is_none());
+}
+
+#[test]
 fn assembles_upstream_syntax_and_memory_section() {
     let program =
         assemble(".memory\n000b 0005\n.code\nmov r0, c6\nadd.w r0, r0, c6\nhalt\n").unwrap();
