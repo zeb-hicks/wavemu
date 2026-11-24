@@ -173,7 +173,7 @@ fn vm_breakpoints_stop_before_an_instruction_and_resume_once() {
     sync_vm_breakpoints(&mut vm, &addresses);
 
     vm.user_run(USER_ID);
-    vm.tick(1);
+    vm.tick(8);
     let user = vm.find_user(USER_ID).unwrap();
     assert_eq!(user.proc.breakpoint_hit(), Some(CODE_START));
     assert_eq!(user.proc.ins_ptr.x, CODE_START);

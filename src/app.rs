@@ -378,7 +378,7 @@ impl WaveApp {
         self.cancel_run();
         self.vm.user_halt(USER_ID);
         self.vm.user_run(USER_ID);
-        self.tick_vm_once();
+        self.tick_vm(1);
         let breakpoint_hit = self.vm_breakpoint_hit();
         self.vm.user_halt(USER_ID);
         if let Some(address) = breakpoint_hit {
@@ -472,8 +472,8 @@ impl WaveApp {
                     let ticks_to_run = tick_accumulator.floor() as usize;
                     tick_accumulator -= ticks_to_run as f64;
 
-                    for _ in 0..ticks_to_run {
-                        this.tick_vm_once();
+                    if ticks_to_run > 0 {
+                        this.tick_vm(ticks_to_run);
                         if let Some(address) = this.vm_breakpoint_hit() {
                             this.run_state = VmRunState::Breakpoint(address);
                             this.status = format!("Stopped at breakpoint 0x{address:04X}.");
@@ -548,8 +548,8 @@ impl WaveApp {
         self.vm.find_user(USER_ID).map(|user| user.proc.ins_ptr.x)
     }
 
-    fn tick_vm_once(&mut self) {
-        self.vm.tick(1);
+    fn tick_vm(&mut self, tick_count: usize) {
+        self.vm.tick(tick_count);
         self.executing_instruction = current_instruction_address(&mut self.vm);
     }
 
