@@ -240,6 +240,12 @@ pub struct GutterClickEvent {
     pub range: Range<usize>,
 }
 
+/// Emitted for a Ctrl-click in editor text, with the clicked UTF-8 byte offset.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditorControlClickEvent {
+    pub offset: usize,
+}
+
 /// The lane that an [`OverviewRulerDecoration`] uses on the vertical scrollbar track.
 ///
 /// This matches Monaco's

@@ -1,5 +1,6 @@
 mod components;
 mod debugger;
+mod memory;
 mod overlay;
 
 use super::theme::Palette;
@@ -143,6 +144,7 @@ fn editor_column(app: &mut WaveApp, palette: &Palette, cx: &mut Context<WaveApp>
 fn code_view_tabs(app: &WaveApp, cx: &mut Context<WaveApp>, palette: &Palette) -> Tabs {
     let code_selected = app.code_view == CodeView::Code;
     let overlay_selected = app.code_view == CodeView::StreamOverlay;
+    let memory_selected = app.code_view == CodeView::Memory;
 
     Tabs::new("code-view-tabs")
         .flex()
@@ -156,6 +158,17 @@ fn code_view_tabs(app: &WaveApp, cx: &mut Context<WaveApp>, palette: &Palette) -
             })),
             "Code",
             code_selected,
+            palette,
+        ))
+        .child(code_tab(
+            Tab::new("code-view-memory").on_click(cx.listener(|this, _, _, cx| {
+                this.release_overlay_grab();
+                this.hovered_ship = None;
+                this.code_view = CodeView::Memory;
+                cx.notify();
+            })),
+            "Memory",
+            memory_selected,
             palette,
         ))
         .child(code_tab(
@@ -206,5 +219,8 @@ fn code_view_panel(app: &mut WaveApp, palette: &Palette, cx: &mut Context<WaveAp
         })
         .when(code_view == CodeView::StreamOverlay, |this| {
             this.child(overlay::render(app, palette, cx))
+        })
+        .when(code_view == CodeView::Memory, |this| {
+            this.child(memory::render(app, palette, cx))
         })
 }

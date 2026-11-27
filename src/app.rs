@@ -8,8 +8,9 @@ use std::{
 
 use gpui_kit::base::StepAction;
 use gpui_kit::base::input::{
-    GutterClickEvent, GutterDecoration, GutterDecorationCollection, GutterDecorationShape,
-    InputEvent, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle,
+    EditorControlClickEvent, GutterClickEvent, GutterDecoration, GutterDecorationCollection,
+    GutterDecorationShape, InputEvent, RangeDecoration, RangeDecorationCollection,
+    RangeDecorationStyle,
 };
 use gpui_kit::component::Theme;
 use gpui_kit::component::input::{EditorState, InputState};
@@ -23,6 +24,7 @@ use meivm2::{
 use waveasm::{AssembledProgram, AssemblyDiagnostic, assemble, assemble_with_diagnostics};
 
 mod diagnostics;
+mod memory;
 mod source_map;
 mod syntax;
 mod theme;
@@ -65,6 +67,7 @@ enum VmRunState {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CodeView {
     Code,
+    Memory,
     StreamOverlay,
 }
 
@@ -110,6 +113,7 @@ pub(crate) struct WaveApp {
     compiler_underlines: RangeDecorationCollection,
     _breakpoint_subscription: Subscription,
     _editor_change_subscription: Subscription,
+    _editor_navigation_subscription: Subscription,
     tick_rate_input: Entity<InputState>,
     tick_rate: u32,
     vm: Box<SimulationVM>,
@@ -117,11 +121,13 @@ pub(crate) struct WaveApp {
     program: Option<AssembledProgram>,
     source_regions: Vec<Option<CodeRegion>>,
     private_code_end: u16,
+    loaded_word_map: Vec<source_map::MappedWord>,
     pending_auto_program: Option<(AssembledProgram, String)>,
     loaded_source: Option<String>,
     current_file: Option<PathBuf>,
     run_state: VmRunState,
     code_view: CodeView,
+    memory_view: memory::MemoryView,
     run_generation: u64,
     compile_generation: u64,
     overlay_grab: Option<ActiveOverlayGrab>,
@@ -207,6 +213,7 @@ impl WaveApp {
         let editor_change_subscription =
             cx.subscribe(&editor, move |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
+                    this.memory_view.selected.clear();
                     this.update_bank_section_tints(cx);
                     this.update_execution_line(cx);
                     changed_underlines.clear(cx);
@@ -223,6 +230,10 @@ impl WaveApp {
                 .max(MAX_TICK_RATE as f64)
                 .validate(|value, _| parse_tick_rate(value).is_some())
         });
+        let editor_navigation_subscription =
+            cx.subscribe(&editor, |this, _, event: &EditorControlClickEvent, cx| {
+                this.navigate_from_code(event.offset, cx);
+            });
 
         let mut app = Self {
             editor,
@@ -236,6 +247,7 @@ impl WaveApp {
             compiler_underlines,
             _breakpoint_subscription: breakpoint_subscription,
             _editor_change_subscription: editor_change_subscription,
+            _editor_navigation_subscription: editor_navigation_subscription,
             tick_rate_input,
             tick_rate: DEFAULT_TICK_RATE,
             vm: SimulationVM::new(),
@@ -243,11 +255,13 @@ impl WaveApp {
             program: None,
             source_regions: Vec::new(),
             private_code_end: CODE_START,
+            loaded_word_map: Vec::new(),
             pending_auto_program: None,
             loaded_source: None,
             current_file: None,
             run_state: VmRunState::Halted,
             code_view: CodeView::Code,
+            memory_view: memory::MemoryView::default(),
             run_generation: 0,
             compile_generation: 0,
             overlay_grab: None,
@@ -603,8 +617,105 @@ impl WaveApp {
         self.source_regions =
             source_map::source_regions(source).expect("loaded source regions have been validated");
         self.private_code_end = private_code_end(program, source, &self.source_regions);
+        self.loaded_word_map = source_map::loaded_word_map(
+            source,
+            program,
+            &self.source_regions,
+            self.private_code_end,
+        );
+        self.memory_view.selected.clear();
         self.loaded_source = Some(source.to_owned());
         self.run_state = VmRunState::Halted;
+    }
+
+    fn mapping_is_current(&mut self, cx: &mut Context<Self>) -> bool {
+        match self.loaded_source.as_deref() {
+            None => self.status = "Load a program before navigating memory.".to_owned(),
+            Some(source) if self.editor.read(cx).text().to_string() != source => {
+                self.status =
+                    "Memory navigation is unavailable until the loaded source matches the editor."
+                        .to_owned();
+            }
+            Some(_) => return true,
+        }
+        cx.notify();
+        false
+    }
+
+    fn navigate_from_code(&mut self, offset: usize, cx: &mut Context<Self>) {
+        if !self.mapping_is_current(cx) {
+            return;
+        }
+        let source = self
+            .loaded_source
+            .as_deref()
+            .expect("current mapping has loaded source");
+        let line = source.as_bytes()[..offset.min(source.len())]
+            .iter()
+            .filter(|&&byte| byte == b'\n')
+            .count();
+        let Some(range) = source_line_range(source, line) else {
+            return;
+        };
+        let locations = self
+            .loaded_word_map
+            .iter()
+            .filter(|word| {
+                word.source_parts
+                    .iter()
+                    .any(|part| part.start < range.end && part.end > range.start)
+            })
+            .map(|word| word.location)
+            .collect::<Vec<_>>();
+        if locations.is_empty() {
+            self.status = "This source line has no loaded memory words.".to_owned();
+        } else {
+            let active_bank = self
+                .vm
+                .find_user(USER_ID)
+                .map_or(0, |user| user.proc.bank1_select);
+            self.memory_view.reveal(locations, active_bank);
+            self.release_overlay_grab();
+            self.code_view = CodeView::Memory;
+            self.status = "Showing loaded words for the selected source line.".to_owned();
+        }
+        cx.notify();
+    }
+
+    fn navigate_from_memory(
+        &mut self,
+        location: CodeAddress,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.mapping_is_current(cx) {
+            return;
+        }
+        if let Some(word) = self
+            .loaded_word_map
+            .iter()
+            .find(|word| word.location == location)
+        {
+            let parts = word.source_parts.clone();
+            self.editor.update(cx, |editor, cx| {
+                if let Some((first, rest)) = parts.split_first() {
+                    editor.set_selected_range(first.clone(), cx);
+                    for range in rest {
+                        editor.add_selection(range.clone(), cx);
+                    }
+                }
+            });
+            self.code_view = CodeView::Code;
+            self.editor
+                .update(cx, |editor, cx| editor.focus(window, cx));
+            self.status = format!("Source for address 0x{:04X}.", location.address);
+        } else {
+            self.status = format!(
+                "Address 0x{:04X} has no loaded source mapping.",
+                location.address
+            );
+        }
+        cx.notify();
     }
 
     fn step(&mut self, cx: &mut Context<Self>) {

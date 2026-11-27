@@ -1,5 +1,5 @@
 use gpui_kit::component::{Theme, ThemeMode, ThemeRegistry};
-use gpui_kit::{App, Hsla, Pixels, px, rgb};
+use gpui_kit::{App, Hsla, Pixels, Rgba, px, rgb};
 
 const SYNTAX_THEME_NAME: &str = "Wave2 Syntax";
 const SYNTAX_THEME_CONFIG: &str = r##"
@@ -32,6 +32,7 @@ pub(crate) struct Palette {
     pub(super) border: Hsla,
     pub(super) input_border: Hsla,
     pub(super) muted_foreground: Hsla,
+    pub(super) accent: Hsla,
     pub(super) accent_foreground: Hsla,
     pub(super) button: Hsla,
     pub(super) button_foreground: Hsla,
@@ -75,6 +76,7 @@ impl Palette {
             border: theme.border,
             input_border: theme.input,
             muted_foreground: theme.muted_foreground,
+            accent: theme.accent,
             accent_foreground: theme.accent_foreground,
             button: theme.button_primary,
             button_foreground: theme.button_primary_foreground,
@@ -93,6 +95,17 @@ impl Palette {
             radius: theme.radius,
         }
     }
+}
+
+pub(super) fn memory_link_color(accent: Hsla, dimmed: bool) -> Hsla {
+    if !dimmed {
+        return accent;
+    }
+    let mut color = Rgba::from(accent);
+    color.r *= 0.8;
+    color.g *= 0.8;
+    color.b *= 0.8;
+    color.into()
 }
 
 pub(crate) fn install(cx: &mut App) {
@@ -152,9 +165,21 @@ pub(crate) fn install(cx: &mut App) {
 mod tests {
     use gpui_kit::base::input::HighlightStyleResolver;
 
-    use super::{JumpArrowColors, SYNTAX_THEME_CONFIG, SYNTAX_THEME_NAME};
+    use super::{JumpArrowColors, SYNTAX_THEME_CONFIG, SYNTAX_THEME_NAME, memory_link_color};
     use gpui_kit::component::{Theme, ThemeRegistry};
-    use gpui_kit::{Hsla, rgb};
+    use gpui_kit::{Hsla, Rgba, rgb};
+
+    #[test]
+    fn memory_link_dimming_scales_rgb_channels_without_changing_alpha() {
+        let accent = Hsla::from(rgb(0xb45309)).alpha(0.7);
+        assert_eq!(memory_link_color(accent, false), accent);
+        let full = Rgba::from(accent);
+        let dimmed = Rgba::from(memory_link_color(accent, true));
+        assert!((dimmed.r - full.r * 0.8).abs() < 0.00001);
+        assert!((dimmed.g - full.g * 0.8).abs() < 0.00001);
+        assert!((dimmed.b - full.b * 0.8).abs() < 0.00001);
+        assert!((dimmed.a - full.a).abs() < 0.00001);
+    }
 
     #[test]
     fn jump_arrow_colors_are_selected_independently() {

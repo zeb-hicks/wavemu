@@ -22,6 +22,144 @@ pub(super) struct CodeAddress {
     pub(super) address: u16,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct MappedWord {
+    pub(super) location: CodeAddress,
+    pub(super) source: Range<usize>,
+    pub(super) source_parts: Vec<Range<usize>>,
+    pub(super) dim_link: bool,
+}
+
+/// Map only words which were actually written by the loader and have source provenance.
+pub(super) fn loaded_word_map(
+    source: &str,
+    program: &waveasm::AssembledProgram,
+    regions: &[Option<CodeRegion>],
+    private_code_end: u16,
+) -> Vec<MappedWord> {
+    let mut result = Vec::new();
+    let mut digits = Vec::new();
+    let mut in_memory = false;
+    let mut offset = 0;
+    for line in source.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if trimmed.starts_with(".memory") {
+            in_memory = true;
+        } else if trimmed.starts_with(".code") || trimmed.starts_with(".bank") {
+            in_memory = false;
+        } else if in_memory {
+            let content = line.split(';').next().unwrap_or_default();
+            digits.extend(
+                content
+                    .char_indices()
+                    .filter_map(|(i, c)| c.is_ascii_hexdigit().then_some(offset + i)),
+            );
+        }
+        offset += line.len();
+    }
+    for (address, word) in digits
+        .chunks_exact(4)
+        .enumerate()
+        .take(program.memory.len())
+    {
+        if address >= usize::from(super::CODE_START)
+            && address < usize::from(super::CODE_START) + program.code.len()
+        {
+            continue;
+        }
+        let mut parts: Vec<Range<usize>> = Vec::new();
+        for &digit in word {
+            if let Some(previous) = parts.last_mut() {
+                if !source[previous.end..digit].contains('\n') {
+                    previous.end = digit + 1;
+                    continue;
+                }
+            }
+            parts.push(digit..digit + 1);
+        }
+        result.push(MappedWord {
+            location: CodeAddress {
+                region: CodeRegion::Private,
+                address: address as u16,
+            },
+            source: word[0]..word[3] + 1,
+            source_parts: parts,
+            dim_link: false,
+        });
+    }
+
+    let mut starts: BTreeMap<CodeRegion, BTreeMap<u16, usize>> = BTreeMap::new();
+    for (&line, &address) in &program.source_map {
+        let Some(region) = regions.get(line).copied().flatten() else {
+            continue;
+        };
+        let Some(range) = source_line_range(source, line) else {
+            continue;
+        };
+        let text = source[range]
+            .split([';', '#'])
+            .next()
+            .unwrap_or_default()
+            .trim();
+        if text.is_empty() || (text.starts_with(':') && !text.contains(char::is_whitespace)) {
+            continue;
+        }
+        starts.entry(region).or_default().insert(address, line);
+    }
+    for (region, entries) in starts {
+        let end = match region {
+            CodeRegion::Private => private_code_end,
+            CodeRegion::Bank(bank) => {
+                meivm2::MEM_PRIV_NVT_END + program.banks.get(&bank).map_or(0, Vec::len) as u16
+            }
+        };
+        for (&address, &line) in &entries {
+            let next = entries
+                .range((
+                    std::ops::Bound::Excluded(address),
+                    std::ops::Bound::Unbounded,
+                ))
+                .next()
+                .map_or(end, |(&next, _)| next.min(end));
+            let Some(source) = source_line_range(source, line) else {
+                continue;
+            };
+            for word in address..next {
+                result.push(MappedWord {
+                    location: CodeAddress {
+                        region,
+                        address: word,
+                    },
+                    source: source.clone(),
+                    source_parts: vec![source.clone()],
+                    dim_link: false,
+                });
+            }
+        }
+    }
+    let line_starts = std::iter::once(0)
+        .chain(source.match_indices('\n').map(|(index, _)| index + 1))
+        .collect::<Vec<_>>();
+    result.sort_by_key(|word| word.location);
+    let mut previous: Option<(CodeAddress, usize)> = None;
+    let mut dimmed = false;
+    for word in &mut result {
+        let line = line_starts.partition_point(|&start| start <= word.source.start) - 1;
+        if let Some((location, previous_line)) = previous {
+            if location.region != word.location.region
+                || location.address.checked_add(1) != Some(word.location.address)
+            {
+                dimmed = false;
+            } else if line != previous_line {
+                dimmed = !dimmed;
+            }
+        }
+        word.dim_link = dimmed;
+        previous = Some((word.location, line));
+    }
+    result
+}
+
 pub(super) fn source_regions(source: &str) -> Result<Vec<Option<CodeRegion>>, String> {
     let mut current = Some(CodeRegion::Private);
     let mut regions = Vec::new();

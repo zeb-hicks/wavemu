@@ -8,5 +8,8 @@ gpui-kit = "0.11.0"
 meivm2 = { path = "vendor/MeiVM2", default-features = false }
 waveasm = { git = "https://github.com/zeb-hicks/wave2_assembler", rev = "4dad111a80173fe06ee2f817532bd84374c00998" }
 
+[dev-dependencies]
+gpui-kit = { version = "0.11.0", features = ["test-support"] }
+
 [patch.crates-io]
 gpui-base = { path = "vendor/gpui-base" }

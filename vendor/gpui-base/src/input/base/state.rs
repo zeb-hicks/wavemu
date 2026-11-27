@@ -763,6 +763,7 @@ impl InputPresentation {
 impl<M: InputModeKind> EventEmitter<InputEvent> for InputBaseState<M> {}
 impl<M: InputModeKind> EventEmitter<InputEditsEvent> for InputBaseState<M> {}
 impl<M: InputModeKind> EventEmitter<crate::input::GutterClickEvent> for InputBaseState<M> {}
+impl<M: InputModeKind> EventEmitter<crate::input::EditorControlClickEvent> for InputBaseState<M> {}
 
 impl<M: InputModeKind> InputBaseState<M> {
     #[doc(hidden)]
@@ -2906,6 +2907,15 @@ impl<M: InputModeKind> InputBaseState<M> {
 
         if M::on_click(self, event, offset, window, cx) {
             return;
+        }
+
+        if self.is_multi_line()
+            && event.button == MouseButton::Left
+            && event.modifiers.control
+            && !event.modifiers.alt
+            && !event.modifiers.shift
+        {
+            cx.emit(crate::input::EditorControlClickEvent { offset });
         }
 
         // Triple click to select line
@@ -5662,6 +5672,57 @@ impl<M: InputModeKind> InputBaseState<M> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn editor_control_click_emits_clicked_byte_offset(cx: &mut TestAppContext) {
+        use std::{cell::RefCell, rc::Rc};
+        struct Frame(Entity<crate::input::EditorState>);
+        impl Render for Frame {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                crate::input::InputBase::new("frame")
+                    .h(px(100.))
+                    .child(crate::input::Editor::new(&self.0))
+            }
+        }
+
+        cx.update(crate::init);
+        let mut editor = None;
+        let window = cx.open_window(size(px(400.), px(100.)), |window, cx| {
+            let state = cx.new(|cx| crate::input::EditorState::new(window, cx).default_value("alpha\nbeta"));
+            editor = Some(state.clone());
+            Frame(state)
+        });
+        let editor = editor.unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let offsets = Rc::new(RefCell::new(Vec::new()));
+        let observed = offsets.clone();
+        let _subscription = cx.update(|_, cx| {
+            cx.subscribe(&editor, move |_, event: &crate::input::EditorControlClickEvent, _| {
+                observed.borrow_mut().push(event.offset);
+            })
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let position = editor.read_with(&cx, |state, _| state.input_bounds.center());
+        let expected = editor.read_with(&cx, |state, _| state.index_for_mouse_position(position).0);
+        for control in [false, true] {
+            let modifiers = gpui::Modifiers { control, ..Default::default() };
+            cx.simulate_event(MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers,
+                click_count: 1,
+                first_mouse: false,
+            });
+            cx.simulate_event(MouseUpEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers,
+                click_count: 1,
+            });
+        }
+        cx.run_until_parked();
+        assert_eq!(&*offsets.borrow(), &[expected]);
+    }
 
     #[gpui::test]
     fn test_set_value_waits_for_the_first_layout(cx: &mut TestAppContext) {

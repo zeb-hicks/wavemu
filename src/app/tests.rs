@@ -475,8 +475,14 @@ fn banked_breakpoint_resume_does_not_skip_a_different_bank() {
 #[test]
 fn tick_rate_must_be_within_supported_bounds() {
     assert_eq!(parse_tick_rate("0"), None);
-    assert_eq!(parse_tick_rate(&MIN_TICK_RATE.to_string()), Some(MIN_TICK_RATE));
-    assert_eq!(parse_tick_rate(&MAX_TICK_RATE.to_string()), Some(MAX_TICK_RATE));
+    assert_eq!(
+        parse_tick_rate(&MIN_TICK_RATE.to_string()),
+        Some(MIN_TICK_RATE)
+    );
+    assert_eq!(
+        parse_tick_rate(&MAX_TICK_RATE.to_string()),
+        Some(MAX_TICK_RATE)
+    );
     assert_eq!(parse_tick_rate(&(MIN_TICK_RATE - 1).to_string()), None);
     assert_eq!(parse_tick_rate(&(MAX_TICK_RATE + 1).to_string()), None);
     assert_eq!(parse_tick_rate("60.5"), None);
@@ -632,4 +638,350 @@ fn labelled_jumps_resolve_conditional_and_unconditional_endpoints() {
             },
         ]
     );
+}
+
+#[test]
+fn memory_inspection_is_read_only_and_respects_banks_and_module_mapping() {
+    let mut vm = SimulationVM::new();
+    let user = vm.make_user(USER_ID);
+    user.proc.bank1_select = 0x10;
+    user.proc.mod_selects[0] = 0x4000;
+    user.ship.flight.req_vel_x = 0x1234;
+    user.write_priv(0, 0x100, 0xabcd);
+    let block_count = user.mem_blocks.len();
+
+    assert_eq!(memory::value(&vm, 0x100, 0x10), Some(0xabcd));
+    assert_eq!(memory::value(&vm, 0x100, 0x11), Some(0));
+    assert_eq!(memory::value(&vm, 0x100, 0), None);
+    assert_eq!(memory::value(&vm, 0x324, 0), Some(0x1234));
+    assert_eq!(memory::word_name(&vm, 0x324).as_deref(), Some("RRVx"));
+    assert_eq!(memory::value(&vm, 0x400, 0), None);
+    assert_eq!(memory::value(&vm, 0x1000, 0), Some(0));
+    assert_eq!(memory::value(&vm, 0x3000, 0), None);
+    let user = vm.find_user(USER_ID).unwrap();
+    assert_eq!(user.proc.bank1_select, 0x10);
+    assert_eq!(user.mem_blocks.len(), block_count);
+    assert_eq!(user.ship.flight.req_vel_x, 0x1234);
+
+    vm.find_user_mut(USER_ID).unwrap().proc.mod_selects[0] = 0x4050;
+    assert_eq!(memory::word_name(&vm, 0x324).as_deref(), Some("NASx"));
+    assert_eq!(memory::value(&vm, 0x324, 0), Some(0));
+}
+
+#[test]
+fn memory_view_reveals_locations_without_changing_the_active_bank() {
+    let mut view = memory::MemoryView::default();
+    assert_eq!(view.bank(0x11), 0x11);
+    let location = CodeAddress {
+        region: CodeRegion::Bank(0x14),
+        address: 0x0108,
+    };
+    view.expanded[2] = false;
+    view.reveal(vec![location], 0x11);
+    assert_eq!(view.bank(0x11), 0x14);
+    assert!(view.expanded[2]);
+    assert_eq!(view.selected, [location]);
+    view.bank_override = None;
+    assert_eq!(view.bank(0x11), 0x11);
+    view.reveal(
+        vec![CodeAddress {
+            region: CodeRegion::Bank(0x11),
+            address: 0x100,
+        }],
+        0x11,
+    );
+    assert_eq!(view.bank_override, None);
+    assert_eq!(memory::section_for(0xffff), Some(7));
+}
+
+#[test]
+fn loaded_word_mapping_handles_memory_fragments_and_banked_instructions() {
+    let source =
+        ".memory\n00\n0f 1234\n.code\n:start\nset r0, $4321\nhalt\n.bank 2\nset r1, $5678\nhalt\n";
+    let program = assemble(source).unwrap();
+    let regions = source_map::source_regions(source).unwrap();
+    let end = private_code_end(&program, source, &regions);
+    let mapping = source_map::loaded_word_map(source, &program, &regions, end);
+    let lookup = |region, address| {
+        mapping
+            .iter()
+            .find(|word| word.location == CodeAddress { region, address })
+            .unwrap()
+    };
+    assert_eq!(
+        &source[lookup(CodeRegion::Private, 0).source.clone()],
+        "00\n0f"
+    );
+    assert_eq!(
+        lookup(CodeRegion::Private, 0)
+            .source_parts
+            .iter()
+            .map(|range| &source[range.clone()])
+            .collect::<Vec<_>>(),
+        ["00", "0f"]
+    );
+    assert_eq!(
+        &source[lookup(CodeRegion::Private, 1).source.clone()],
+        "1234"
+    );
+    let instruction = lookup(CodeRegion::Private, CODE_START);
+    assert!(source[instruction.source.clone()].contains("set r0"));
+    assert_eq!(
+        instruction.source,
+        lookup(CodeRegion::Private, CODE_START + 1).source
+    );
+    assert!(source[lookup(CodeRegion::Bank(0x12), 0x100).source.clone()].contains("set r1"));
+    assert_ne!(
+        lookup(CodeRegion::Bank(0x12), 0x100).source,
+        lookup(CodeRegion::Private, CODE_START).source
+    );
+}
+
+#[test]
+fn memory_fragments_do_not_claim_intervening_code_lines() {
+    let source = ".memory\n00\n.code\nnop\n.memory\n0f\n.code\nhalt\n";
+    let program = assemble(source).unwrap();
+    let regions = source_map::source_regions(source).unwrap();
+    let mapping = source_map::loaded_word_map(
+        source,
+        &program,
+        &regions,
+        private_code_end(&program, source, &regions),
+    );
+    let word = mapping
+        .iter()
+        .find(|word| word.location == code_address(0, 0))
+        .unwrap();
+    let code_line = source_line_range(source, 3).unwrap();
+    assert!(
+        !word
+            .source_parts
+            .iter()
+            .any(|part| part.start < code_line.end && part.end > code_line.start)
+    );
+    assert_eq!(word.source_parts.len(), 2);
+}
+
+#[test]
+fn memory_links_alternate_by_source_line_and_reset_at_region_gaps() {
+    let source = ".memory\n0001 0002\n\n0003\n.code\nset r0, $4321\n\nnop\n; comment\nhalt\n.bank 1\nnop\nnop\n";
+    let program = assemble(source).unwrap();
+    let regions = source_map::source_regions(source).unwrap();
+    let mapping = source_map::loaded_word_map(
+        source,
+        &program,
+        &regions,
+        private_code_end(&program, source, &regions),
+    );
+    let dimmed = |region, address| {
+        mapping
+            .iter()
+            .find(|word| word.location == CodeAddress { region, address })
+            .unwrap()
+            .dim_link
+    };
+    assert!(!dimmed(CodeRegion::Private, 0));
+    assert!(!dimmed(CodeRegion::Private, 1));
+    assert!(dimmed(CodeRegion::Private, 2));
+    assert!(!dimmed(CodeRegion::Private, 0x40));
+    assert!(!dimmed(CodeRegion::Private, 0x41));
+    assert!(dimmed(CodeRegion::Private, 0x42));
+    assert!(!dimmed(CodeRegion::Private, 0x43));
+    assert!(!dimmed(CodeRegion::Bank(0x11), 0x100));
+    assert!(dimmed(CodeRegion::Bank(0x11), 0x101));
+}
+
+#[gpui_kit::test]
+fn memory_navigation_reveals_loaded_words_and_rejects_stale_source(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        install_theme(cx);
+    });
+    let (app, cx) = cx.add_window_view(WaveApp::new);
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let word = app.read_with(cx, |app, _| {
+        app.loaded_word_map
+            .iter()
+            .find(|word| {
+                word.location.region == CodeRegion::Private && word.location.address >= CODE_START
+            })
+            .unwrap()
+            .clone()
+    });
+    assert_eq!(word.location.address, CODE_START);
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.editor.update(cx, |editor, cx| {
+                editor.set_selected_range(word.source.start..word.source.start, cx);
+                editor.focus(window, cx);
+            });
+        });
+        window.draw(cx).clear(cx);
+    });
+    let position = app.read_with(cx, |app, cx| {
+        let (bounds, line_height) = app.editor.read(cx).cursor_layout().unwrap();
+        gpui_kit::point(
+            bounds.origin.x + px(2.),
+            bounds.origin.y + line_height * 0.5,
+        )
+    });
+    cx.simulate_click(
+        position,
+        gpui_kit::Modifiers {
+            control: true,
+            ..Default::default()
+        },
+    );
+    app.read_with(cx, |app, _| {
+        assert!(app.code_view == CodeView::Memory);
+        assert!(app.memory_view.selected.contains(&word.location));
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    for width in [700., 1000., 1600.] {
+        cx.simulate_resize(gpui_kit::size(px(width), px(900.)));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let vector = cx
+            .debug_bounds("memory-vector-0040")
+            .expect("mapped vector is visible");
+        let previous = cx
+            .debug_bounds("memory-vector-003c")
+            .expect("previous vector is visible");
+        let details = cx
+            .debug_bounds("memory-info-0040")
+            .expect("source details are visible");
+        let previous_details = cx
+            .debug_bounds("memory-info-003c")
+            .expect("previous row details are visible");
+        assert_eq!(vector.size.width, px(220.));
+        assert_eq!(previous.size.width, px(220.));
+        assert_eq!(vector.origin.x, previous.origin.x);
+        assert_eq!(details.origin.x, vector.right() + px(8.));
+        assert_eq!(details.origin.x, previous_details.origin.x);
+    }
+    let bounds = cx
+        .debug_bounds("memory-word-0040")
+        .expect("mapped word is visible");
+    let edge = cx
+        .debug_bounds("memory-link-0040")
+        .expect("mapped word has a link indicator");
+    assert_eq!(edge.size.height, px(2.));
+    assert!(edge.bottom() <= bounds.bottom());
+    assert!(cx.debug_bounds("memory-word-003c").is_some());
+    assert!(cx.debug_bounds("memory-link-003c").is_none());
+    cx.simulate_click(
+        bounds.center(),
+        gpui_kit::Modifiers {
+            control: true,
+            ..Default::default()
+        },
+    );
+    app.read_with(cx, |app, cx| {
+        assert!(app.code_view == CodeView::Code);
+        assert_eq!(app.editor.read(cx).selected_range(), word.source);
+    });
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        app.update(cx, |app, cx| {
+            app.editor
+                .update(cx, |editor, cx| editor.set_value("edited", window, cx));
+            app.navigate_from_code(0, cx);
+            assert!(app.code_view == CodeView::Code);
+            assert!(app.status.contains("unavailable"));
+            app.code_view = CodeView::Memory;
+            app.navigate_from_memory(word.location, window, cx);
+            assert!(app.code_view == CodeView::Memory);
+            assert!(app.status.contains("unavailable"));
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    assert!(
+        cx.debug_bounds("memory-word-0040").is_some(),
+        "the word remains visible with stale source"
+    );
+    assert!(cx.debug_bounds("memory-link-0040").is_none());
+    assert!(cx.debug_bounds("memory-info-0040").is_none());
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.loaded_source = None;
+            app.navigate_from_memory(word.location, window, cx);
+            assert!(app.code_view == CodeView::Memory);
+            assert!(app.status.contains("Load a program"));
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn bank_paging_does_not_change_vm_selection(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        install_theme(cx);
+    });
+    let (app, cx) = cx.add_window_view(WaveApp::new);
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.vm.find_user_mut(USER_ID).unwrap().proc.bank1_select = 0x10;
+            app.memory_view.reveal(
+                vec![CodeAddress {
+                    region: CodeRegion::Bank(0x10),
+                    address: 0x100,
+                }],
+                0x10,
+            );
+            app.code_view = CodeView::Memory;
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let next = cx
+        .debug_bounds("memory-bank-next")
+        .expect("bank pager is visible");
+    cx.simulate_click(next.center(), Default::default());
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.memory_view.bank_override, Some(0x11));
+        assert_eq!(app.vm.find_user(USER_ID).unwrap().proc.bank1_select, 0x10);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let follow = cx
+        .debug_bounds("memory-bank-follow")
+        .expect("follow control is visible");
+    cx.simulate_click(follow.center(), Default::default());
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.memory_view.bank_override, None);
+        assert_eq!(app.vm.find_user(USER_ID).unwrap().proc.bank1_select, 0x10);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let heading = cx
+        .debug_bounds("memory-section-2")
+        .expect("bank heading is visible");
+    cx.simulate_click(heading.center(), Default::default());
+    app.read_with(cx, |app, _| assert!(!app.memory_view.expanded[2]));
+}
+
+#[test]
+fn loaded_word_mapping_excludes_overwritten_data_and_trampolines() {
+    let memory = "0001 ".repeat(66);
+    let source = format!(".memory\n{memory}\n.code\njmp :target\n.bank 1\n:target\nhalt\n");
+    let program = assemble(&source).unwrap();
+    let regions = source_map::source_regions(&source).unwrap();
+    let end = private_code_end(&program, &source, &regions);
+    let mapping = source_map::loaded_word_map(&source, &program, &regions, end);
+    let at = |address| {
+        mapping
+            .iter()
+            .filter(|word| {
+                word.location
+                    == CodeAddress {
+                        region: CodeRegion::Private,
+                        address,
+                    }
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(source[at(0x40)[0].source.clone()].contains("jmp"));
+    assert_eq!(at(0x40).len(), 1);
+    assert!(at(end).is_empty());
 }
