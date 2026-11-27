@@ -2,22 +2,6 @@ use gpui_kit::{Div, div, prelude::*, px};
 
 use crate::app::{VmRunState, theme::Palette};
 
-pub(in crate::app::ui) fn button(text: &'static str, palette: &Palette) -> Div {
-    let hover = palette.button_hover;
-    div()
-        .px_3()
-        .py_2()
-        .bg(palette.button)
-        .text_color(palette.button_foreground)
-        .border_1()
-        .border_color(palette.border)
-        .rounded(palette.radius)
-        .cursor_pointer()
-        .text_size(px(12.))
-        .hover(move |style| style.bg(hover))
-        .child(text)
-}
-
 pub(in crate::app::ui) fn run_state_indicator(
     state: VmRunState,
     execution_delay: u32,

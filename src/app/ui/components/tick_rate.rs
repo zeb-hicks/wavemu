@@ -12,17 +12,23 @@ pub fn tick_rate_control(
     palette: &Palette,
 ) -> impl IntoElement {
     let palette = *palette;
+    let theme = Theme::global(cx);
     let tick_rate_focused = input_state.read(cx).focus_handle(cx).is_focused(window);
     let tick_rate_border = if tick_rate_focused {
-        Theme::global(cx).ring
+        theme.ring
     } else {
         palette.border
     };
+    let button_background = theme.tokens.button;
+    let button_hover = theme.tokens.button_hover;
+    let button_active = theme.tokens.button_active;
+    let button_foreground = theme.button_foreground;
+    let button_border = theme.input;
 
     div().w(px(144.)).flex_shrink_0().child(
         div()
             .w_full()
-            .h(px(37.))
+            .h(px(32.))
             .bg(palette.surface)
             .text_color(palette.foreground)
             .border_1()
@@ -39,11 +45,12 @@ pub fn tick_rate_control(
                         button
                             .w(px(28.))
                             .h_full()
-                            .bg(palette.button)
-                            .text_color(palette.button_foreground)
+                            .bg(button_background)
+                            .text_color(button_foreground)
                             .border_r_1()
-                            .border_color(palette.border)
-                            .hover(move |style| style.bg(palette.button_hover))
+                            .border_color(button_border)
+                            .active(move |style| style.bg(button_active))
+                            .hover(move |style| style.bg(button_hover))
                             .child("-")
                     })
                     .input(
@@ -59,11 +66,12 @@ pub fn tick_rate_control(
                         button
                             .w(px(28.))
                             .h_full()
-                            .bg(palette.button)
-                            .text_color(palette.button_foreground)
+                            .bg(button_background)
+                            .text_color(button_foreground)
                             .border_l_1()
-                            .border_color(palette.border)
-                            .hover(move |style| style.bg(palette.button_hover))
+                            .border_color(button_border)
+                            .active(move |style| style.bg(button_active))
+                            .hover(move |style| style.bg(button_hover))
                             .child("+")
                     }),
             ),

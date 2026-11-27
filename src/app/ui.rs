@@ -6,9 +6,9 @@ mod overlay;
 
 use super::WaveApp;
 use super::theme::Palette;
-use components::{button, run_state_indicator, tick_rate_control};
+use components::{run_state_indicator, tick_rate_control};
 use dock::View;
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::{Context, Div, IntoElement, Render, Window, div, prelude::*, px};
 
@@ -30,8 +30,6 @@ fn app_layout(
         .flex_col()
         .w_full()
         .h_full()
-        .gap_4()
-        .p_4()
         .bg(palette.background)
         .text_color(palette.foreground)
         .child(toolbar(app, window, cx, palette))
@@ -66,23 +64,23 @@ fn file_controls(cx: &mut Context<WaveApp>, palette: &Palette) -> Div {
         .items_center()
         .gap_2()
         .child(
-            button("Open", palette)
-                .id("open")
+            Button::new("open")
+                .label("Open")
                 .on_click(cx.listener(|this, _, _, cx| this.open_file(cx))),
         )
         .child(
-            button("Save", palette)
-                .id("save")
+            Button::new("save")
+                .label("Save")
                 .on_click(cx.listener(|this, _, _, cx| this.save_file(cx))),
         )
         .child(
-            button("Save As", palette)
-                .id("save-as")
+            Button::new("save-as")
+                .label("Save As")
                 .on_click(cx.listener(|this, _, _, cx| this.save_file_as(cx))),
         )
         .child(div().w(px(1.)).h(px(24.)).bg(palette.border))
-        .child(button("Auth", palette).id("auth"))
-        .child(button("Upload", palette).id("upload"))
+        .child(Button::new("auth").label("Auth"))
+        .child(Button::new("upload").label("Upload"))
         .child(views_menu(cx))
 }
 
@@ -134,8 +132,8 @@ fn execution_controls(
             palette,
         ))
         .child(
-            button("Step", palette)
-                .id("step")
+            Button::new("step")
+                .label("Step")
                 .on_click(cx.listener(|this, _, _, cx| this.step(cx))),
         )
         .child(
@@ -144,20 +142,21 @@ fn execution_controls(
                 .items_center()
                 .gap_2()
                 .child(
-                    button("Run", palette)
-                        .id("run")
+                    Button::new("run")
+                        .label("Run")
+                        .primary()
                         .on_click(cx.listener(|this, _, _, cx| this.run(cx))),
                 )
                 .child(tick_rate_control(&app.tick_rate_input, window, cx, palette)),
         )
         .child(
-            button("Halt", palette)
-                .id("halt")
+            Button::new("halt")
+                .label("Halt")
                 .on_click(cx.listener(|this, _, _, cx| this.halt(cx))),
         )
         .child(
-            button("Restart", palette)
-                .id("restart")
+            Button::new("restart")
+                .label("Restart")
                 .on_click(cx.listener(|this, _, _, cx| this.restart(cx))),
         )
 }
