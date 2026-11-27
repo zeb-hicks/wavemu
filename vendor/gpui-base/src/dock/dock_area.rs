@@ -10,10 +10,10 @@ use std::{
 
 use anyhow::Result;
 use gpui::{
-    AnyElement, AnyView, App, AppContext as _, Axis, Bounds, Context, Div, Empty, Entity,
-    EventEmitter, FocusHandle, Focusable, InteractiveElement as _, IntoElement, ParentElement,
-    Pixels, Point, Render, SharedString, Stateful, Styled as _, Subscription, WeakEntity, Window,
-    div, prelude::FluentBuilder as _, px,
+    Along as _, AnyElement, AnyView, App, AppContext as _, Axis, Bounds, Context, Div, Empty,
+    Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
+    ParentElement, Pixels, Point, Render, SharedString, Size, Stateful, Styled as _, Subscription,
+    WeakEntity, Window, div, prelude::FluentBuilder as _, px, size,
 };
 
 use crate::{
@@ -108,6 +108,7 @@ pub struct DockArea {
     groups: HashMap<NodeId, Cached<TabGroup>>,
     splits: HashMap<NodeId, CachedSplit>,
     panels: HashMap<PanelId, Arc<dyn PanelView>>,
+    panel_minimums: HashMap<&'static str, Size<Pixels>>,
 
     locked: bool,
     zoomed: Option<Zoomed>,
@@ -141,6 +142,7 @@ impl DockArea {
             groups: HashMap::new(),
             splits: HashMap::new(),
             panels: HashMap::new(),
+            panel_minimums: HashMap::new(),
             locked: false,
             zoomed: None,
             focus_handle: cx.focus_handle(),
@@ -196,6 +198,27 @@ impl DockArea {
     /// The live view for a panel, if the dock still holds it.
     pub fn panel(&self, panel: PanelId) -> Option<&Arc<dyn PanelView>> {
         self.panels.get(&panel)
+    }
+
+    /// Set the minimum outer size of a panel, including its tab bar.
+    ///
+    /// The largest minimum in a tab group applies to the whole group.
+    /// Constraints are relaxed proportionally if the available space cannot
+    /// accommodate them. Panels without an entry retain the default minimum.
+    pub fn set_panel_minimum(
+        &mut self,
+        panel_name: &'static str,
+        minimum: Size<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        assert!(
+            f32::from(minimum.width).is_finite()
+                && f32::from(minimum.height).is_finite()
+                && minimum.width >= px(0.)
+                && minimum.height >= px(0.)
+        );
+        self.panel_minimums.insert(panel_name, minimum);
+        cx.notify();
     }
 
     pub fn is_locked(&self) -> bool {
@@ -1294,6 +1317,118 @@ impl DockArea {
             .map(|(placement, _)| *placement)
     }
 
+    fn node_minimum(&self, node: &PaneNode, cx: &App) -> Option<Size<Pixels>> {
+        match node.kind() {
+            PaneRef::Tabs { panels, .. } => {
+                let mut result: Option<Size<Pixels>> = None;
+                for id in panels {
+                    let Some(panel) = self.panels.get(id).filter(|panel| panel.visible(cx)) else {
+                        continue;
+                    };
+                    let minimum = self
+                        .panel_minimums
+                        .get(panel.panel_name(cx))
+                        .copied()
+                        .unwrap_or(size(PANEL_MIN_SIZE, PANEL_MIN_SIZE));
+                    result = Some(match result {
+                        Some(current) => size(
+                            current.width.max(minimum.width),
+                            current.height.max(minimum.height),
+                        ),
+                        None => minimum,
+                    });
+                }
+                result
+            }
+            PaneRef::Split { axis, children, .. } => {
+                let mut result: Option<Size<Pixels>> = None;
+                for child in children {
+                    let Some(child) = self.node_minimum(child, cx) else {
+                        continue;
+                    };
+                    result = Some(match result {
+                        None => child,
+                        Some(current) if axis == Axis::Horizontal => size(
+                            current.width + child.width,
+                            current.height.max(child.height),
+                        ),
+                        Some(current) => size(
+                            current.width.max(child.width),
+                            current.height + child.height,
+                        ),
+                    });
+                }
+                result
+            }
+        }
+    }
+
+    fn region_minimum(&self, placement: DockPlacement, cx: &App) -> Size<Pixels> {
+        self.layout(placement)
+            .and_then(|tree| self.node_minimum(tree.root(), cx))
+            .unwrap_or(size(px(0.), px(0.)))
+    }
+
+    fn dock_extents(&self, cx: &App) -> ([Pixels; 3], [Pixels; 2]) {
+        let extent = |placement| {
+            self.docks.get(&placement).map_or(px(0.), |pane| {
+                if pane.dock.live_size().is_some() || pane.dock.is_open() {
+                    pane.dock.live_size().unwrap_or(pane.dock.size())
+                } else {
+                    self.renderer.closed_dock_extent(placement)
+                }
+            })
+        };
+        let minimum = |placement, axis: Axis| {
+            self.docks.get(&placement).map_or(px(0.), |pane| {
+                if pane.dock.live_size().is_some() {
+                    self.renderer.closed_dock_extent(placement)
+                } else if pane.dock.is_open() {
+                    self.region_minimum(placement, cx).along(axis)
+                } else {
+                    self.renderer.closed_dock_extent(placement)
+                }
+            })
+        };
+        let center = self.region_minimum(DockPlacement::Center, cx);
+        let bottom_width = self
+            .docks
+            .get(&DockPlacement::Bottom)
+            .map_or(px(0.), |pane| {
+                if pane.dock.is_open() {
+                    self.region_minimum(DockPlacement::Bottom, cx).width
+                } else {
+                    px(0.)
+                }
+            });
+        let horizontal_min = [
+            minimum(DockPlacement::Left, Axis::Horizontal),
+            center.width.max(bottom_width),
+            minimum(DockPlacement::Right, Axis::Horizontal),
+        ];
+        let vertical_min = [
+            center.height,
+            minimum(DockPlacement::Bottom, Axis::Vertical),
+        ];
+        let horizontal = fit_dock_extents(
+            self.bounds.size.width,
+            horizontal_min,
+            [
+                extent(DockPlacement::Left),
+                px(0.),
+                extent(DockPlacement::Right),
+            ],
+            1,
+        );
+        let vertical = fit_dock_extents(
+            self.bounds.size.height,
+            vertical_min,
+            [px(0.), extent(DockPlacement::Bottom)],
+            0,
+        );
+        (horizontal, vertical)
+    }
+
     /// Resize one dock from a pointer position, clamped so neither this dock
     /// nor the one opposite is squeezed below its minimum.
     ///
@@ -1308,6 +1443,10 @@ impl DockArea {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.panel_minimums.is_empty() {
+            self.resize_dock_with_minimums(placement, pointer, window, cx);
+            return;
+        }
         let opposite = match placement {
             DockPlacement::Left => self.dock_size(DockPlacement::Right),
             DockPlacement::Right => self.dock_size(DockPlacement::Left),
@@ -1341,6 +1480,77 @@ impl DockArea {
         cx.notify();
     }
 
+    fn resize_dock_with_minimums(
+        &mut self,
+        placement: DockPlacement,
+        pointer: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (horizontal, vertical) = self.dock_extents(cx);
+        let (available, current, other, own_min, center_min) = match placement {
+            DockPlacement::Left => (
+                self.bounds.size.width,
+                horizontal[0],
+                horizontal[2],
+                self.region_minimum(placement, cx).width,
+                horizontal[1],
+            ),
+            DockPlacement::Right => (
+                self.bounds.size.width,
+                horizontal[2],
+                horizontal[0],
+                self.region_minimum(placement, cx).width,
+                horizontal[1],
+            ),
+            DockPlacement::Bottom => (
+                self.bounds.size.height,
+                vertical[1],
+                px(0.),
+                self.region_minimum(placement, cx).height,
+                vertical[0],
+            ),
+            DockPlacement::Center => return,
+        };
+        // The current center extent may exceed its minimum; reserve only its
+        // actual minimum, relaxed when the whole arrangement cannot fit.
+        let center_required = match placement {
+            DockPlacement::Bottom => self.region_minimum(DockPlacement::Center, cx).height,
+            _ => self.region_minimum(DockPlacement::Center, cx).width.max(
+                self.docks
+                    .get(&DockPlacement::Bottom)
+                    .filter(|pane| pane.dock.is_open())
+                    .map_or(px(0.), |_| {
+                        self.region_minimum(DockPlacement::Bottom, cx).width
+                    }),
+            ),
+        };
+        let center_floor = center_min.min(center_required);
+        let own_floor = own_min.min(current);
+        let max = (available - other - center_floor).max(own_floor);
+        let sizing = DockSizing::new(placement.physical(crate::LayoutDirection::global(cx)))
+            .with_area_bounds(self.bounds);
+        let requested = sizing.size_from_pointer(pointer).min(max);
+        let strip = self.renderer.closed_dock_extent(placement);
+        let Some(pane) = self.docks.get_mut(&placement) else {
+            return;
+        };
+        let was_open = pane.dock.is_open();
+        if placement == DockPlacement::Bottom && pane.dock.is_collapsible() && requested < own_floor
+        {
+            pane.dock.set_open(requested > strip);
+            pane.dock.set_live_size(Some(requested.max(strip)));
+        } else {
+            pane.dock.set_open(true);
+            pane.dock.set_live_size(None);
+            pane.dock.set_size(requested.max(own_floor));
+        }
+        if pane.dock.is_open() != was_open {
+            self.reconcile(window, cx);
+        }
+        cx.notify();
+    }
+
     /// Settle a drag that ended below the minimum: nearer the closed strip it
     /// closes, nearer the minimum it opens at the minimum.
     fn end_dock_resize(
@@ -1350,6 +1560,13 @@ impl DockArea {
         cx: &mut Context<Self>,
     ) {
         let strip = self.renderer.closed_dock_extent(placement);
+        let minimum = if self.panel_minimums.is_empty() {
+            PANEL_MIN_SIZE
+        } else {
+            self.region_minimum(placement, cx)
+                .height
+                .max(PANEL_MIN_SIZE)
+        };
         let Some(pane) = self.docks.get_mut(&placement) else {
             return;
         };
@@ -1358,9 +1575,9 @@ impl DockArea {
         };
         pane.dock.set_live_size(None);
 
-        let open = size >= (strip + PANEL_MIN_SIZE) / 2.;
+        let open = size >= (strip + minimum) / 2.;
         if open {
-            pane.dock.set_size(PANEL_MIN_SIZE);
+            pane.dock.set_size(minimum);
         }
         if pane.dock.is_open() != open {
             pane.dock.set_open(open);
@@ -1397,6 +1614,22 @@ impl DockArea {
                 // slot rigid and the split ends short of its container — the
                 // empty strip this picks the *last shown* slot to avoid.
                 let grows = shown.iter().rposition(|shown| *shown);
+                let minimums = if self.panel_minimums.is_empty() {
+                    None
+                } else {
+                    let requested: Vec<_> = children
+                        .iter()
+                        .map(|child| {
+                            self.node_minimum(child, cx)
+                                .map_or(px(0.), |minimum| minimum.along(axis))
+                        })
+                        .collect();
+                    let available = self
+                        .splits
+                        .get(&node.id())
+                        .map_or(px(0.), |split| split.entity.read(cx).container_size());
+                    Some(fit_minimums(available, &requested))
+                };
                 let panels: Vec<_> = children
                     .iter()
                     .zip(sizes.iter())
@@ -1404,8 +1637,11 @@ impl DockArea {
                     .map(|(ix, (child, size))| {
                         resizable_panel()
                             .visible(shown[ix])
+                            .when_some(minimums.as_ref(), |panel, minimums| {
+                                panel.size_range(minimums[ix]..Pixels::MAX)
+                            })
                             .child(self.render_node(child, window, cx))
-                            // `flex_none` is what makes the size stick.
+                            // Disable growth so a sized slot keeps its share.
                             // `ResizablePanel` sets `flex_grow: 1` on itself,
                             // so a slot given a size would otherwise treat it
                             // as a flex-basis and still absorb an equal share
@@ -1415,11 +1651,17 @@ impl DockArea {
                             // drag records every measured size as pixels; if
                             // all of them became `flex_none`, a later viewport
                             // resize would leave an empty strip after the
-                            // split instead of keeping the Dock filled.
+                            // split instead of keeping the Dock filled. With
+                            // minimums enabled it may still shrink if a
+                            // restored size no longer fits the container.
                             .when_some(*size, |panel, size| {
-                                panel
-                                    .size(size)
-                                    .when(Some(ix) != grows, |panel| panel.flex_none())
+                                panel.size(size).when(Some(ix) != grows, |panel| {
+                                    if minimums.is_some() {
+                                        panel.flex_grow_0().flex_shrink_1()
+                                    } else {
+                                        panel.flex_none()
+                                    }
+                                })
                             })
                     })
                     .collect();
@@ -1481,14 +1723,23 @@ impl DockArea {
         cx: &mut App,
     ) -> Option<AnyElement> {
         let pane = self.docks.get(&placement)?;
-        let dock = self.dock_context(placement, &pane.dock);
+        let mut dock = self.dock_context(placement, &pane.dock);
+        if !self.panel_minimums.is_empty() {
+            let (horizontal, vertical) = self.dock_extents(cx);
+            dock.size = match placement {
+                DockPlacement::Left => horizontal[0],
+                DockPlacement::Right => horizontal[2],
+                DockPlacement::Bottom => vertical[1],
+                DockPlacement::Center => px(0.),
+            };
+        }
 
         // A closed dock keeps what the renderer asks for: by default nothing
         // at the sides and a strip at the bottom so its tab bar stays
         // clickable. Nothing is drawn
         // for a dock with no extent, and the renderer is not asked for chrome
         // nobody can see.
-        let size = if dock.is_open() {
+        let size = if !self.panel_minimums.is_empty() || dock.is_open() {
             dock.size()
         } else {
             self.renderer.closed_dock_extent(placement)
@@ -1566,8 +1817,16 @@ impl Render for DockArea {
             .overflow_hidden()
             // Left dock on the start edge: the right edge in RTL.
             .flex_row_dir(cx)
-            .on_prepaint(move |bounds, _, cx| {
-                area.update(cx, |area, _| area.bounds = bounds);
+            .on_prepaint(move |bounds, window, cx| {
+                let changed = area.read(cx).bounds != bounds;
+                let constrained = !area.read(cx).panel_minimums.is_empty();
+                if changed {
+                    area.update(cx, |area, _| area.bounds = bounds);
+                    if constrained {
+                        let area = area.clone();
+                        window.defer(cx, move |_, cx| area.update(cx, |_, cx| cx.notify()));
+                    }
+                }
             })
             .track_focus(&self.focus_handle)
             .map(|frame| match self.zoomed_view() {
@@ -1600,6 +1859,42 @@ impl Render for DockArea {
                     ),
             })
     }
+}
+
+fn fit_minimums(available: Pixels, requested: &[Pixels]) -> Vec<Pixels> {
+    let total: f32 = requested.iter().map(|value| f32::from(*value)).sum();
+    let available = f32::from(available);
+    let factor = if available > 0. && total > available {
+        available / total
+    } else {
+        1.
+    };
+    requested.iter().map(|value| *value * factor).collect()
+}
+
+fn fit_dock_extents<const N: usize>(
+    available: Pixels,
+    minimums: [Pixels; N],
+    preferred: [Pixels; N],
+    center: usize,
+) -> [Pixels; N] {
+    if available <= px(0.) {
+        return std::array::from_fn(|ix| minimums[ix].max(preferred[ix]));
+    }
+    let minimums = fit_minimums(available, &minimums);
+    let spare = (available - minimums.iter().copied().sum::<Pixels>()).max(px(0.));
+    let desired: [Pixels; N] = std::array::from_fn(|ix| {
+        if ix == center {
+            px(0.)
+        } else {
+            (preferred[ix] - minimums[ix]).max(px(0.))
+        }
+    });
+    let total: Pixels = desired.iter().copied().sum();
+    let factor = if total > spare { spare / total } else { 1. };
+    let mut result: [Pixels; N] = std::array::from_fn(|ix| minimums[ix] + desired[ix] * factor);
+    result[center] += (available - result.iter().copied().sum::<Pixels>()).max(px(0.));
+    result
 }
 
 /// One container's worth of reconciliation work, snapshotted out of the tree.
@@ -2934,6 +3229,188 @@ mod tests {
         for _ in 0..frames {
             cx.update(|window, cx| window.draw(cx).clear(cx));
         }
+    }
+
+    #[gpui::test]
+    fn panel_minimums_follow_nested_splits_and_relax_when_space_is_short(cx: &mut TestAppContext) {
+        let (area, cx) = setup(cx);
+        cx.simulate_resize(size(px(1000.), px(700.)));
+        cx.update(|window, cx| {
+            let a = MeasuredPanel::new("min-a", cx);
+            let b = MeasuredPanel::new("min-b", cx);
+            let c = MeasuredPanel::new("min-c", cx);
+            let d = MeasuredPanel::new("min-d", cx);
+            area.update(cx, |area, cx| {
+                for (name, width, height) in [
+                    ("min-a", 200., 100.),
+                    ("min-b", 300., 120.),
+                    ("min-c", 400., 180.),
+                    ("min-d", 350., 220.),
+                ] {
+                    area.set_panel_minimum(name, size(px(width), px(height)), cx);
+                }
+                area.set_center(
+                    DockLayout::h_split()
+                        .child(DockLayout::tabs().panel(a).panel(b), Some(px(100.)))
+                        .child(
+                            DockLayout::v_split()
+                                .child(DockLayout::tabs().panel(c), Some(px(50.)))
+                                .child(DockLayout::tabs().panel(d), None),
+                            None,
+                        ),
+                    window,
+                    cx,
+                );
+            });
+        });
+        draw_frames(cx, 4);
+        let (root, nested) = cx.read(|cx| {
+            let area = area.read(cx);
+            let root = area.center.root();
+            let PaneRef::Split { children, .. } = root.kind() else {
+                panic!("expected root split")
+            };
+            (root.id(), children[1].id())
+        });
+        let resize = |node, index, pixels, cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                let state = area.read(cx).splits[&node].entity.clone();
+                state.update(cx, |state, cx| {
+                    state.resize_panel(index, pixels, window, cx)
+                });
+            });
+            draw_frames(cx, 3);
+        };
+        let boundary = cx.debug_bounds("min-c").unwrap().left();
+        let start = gpui::point(boundary - px(2.), px(50.));
+        let end = gpui::point(px(1.), px(50.));
+        cx.simulate_mouse_down(start, gpui::MouseButton::Left, gpui::Modifiers::default());
+        cx.simulate_mouse_move(
+            gpui::point(boundary - px(10.), px(50.)),
+            Some(gpui::MouseButton::Left),
+            gpui::Modifiers::default(),
+        );
+        cx.simulate_mouse_move(
+            end,
+            Some(gpui::MouseButton::Left),
+            gpui::Modifiers::default(),
+        );
+        assert!(cx.read(|cx| area.read(cx).splits[&root].entity.read(cx).is_resizing()));
+        cx.simulate_mouse_up(end, gpui::MouseButton::Left, gpui::Modifiers::default());
+        draw_frames(cx, 3);
+        assert!(cx.debug_bounds("min-a").unwrap().size.width >= px(299.));
+        resize(root, 0, px(999.), cx);
+        assert!(cx.debug_bounds("min-c").unwrap().size.width >= px(399.));
+        resize(nested, 0, px(1.), cx);
+        assert!(cx.debug_bounds("min-c").unwrap().size.height >= px(179.));
+        resize(nested, 0, px(999.), cx);
+        assert!(cx.debug_bounds("min-d").unwrap().size.height >= px(219.));
+
+        cx.simulate_resize(size(px(500.), px(250.)));
+        draw_frames(cx, 6);
+        let a = cx.debug_bounds("min-a").unwrap();
+        let c = cx.debug_bounds("min-c").unwrap();
+        let d = cx.debug_bounds("min-d").unwrap();
+        assert!(a.size.width + c.size.width <= px(501.), "a={a:?}, c={c:?}");
+        assert!(
+            c.size.height + d.size.height <= px(251.),
+            "c={c:?}, d={d:?}"
+        );
+        assert!(a.size.width > px(0.) && c.size.width > px(0.));
+        cx.simulate_resize(size(px(1000.), px(700.)));
+        draw_frames(cx, 6);
+        assert!(cx.debug_bounds("min-a").unwrap().size.width >= px(299.));
+        assert!(cx.debug_bounds("min-c").unwrap().size.width >= px(399.));
+    }
+
+    #[gpui::test]
+    fn dock_minimums_limit_side_dividers_and_restore_small_saved_sizes(cx: &mut TestAppContext) {
+        let (area, cx) = setup(cx);
+        cx.simulate_resize(size(px(1000.), px(700.)));
+        cx.update(|window, cx| {
+            for name in ["min-center", "min-right", "min-bottom"] {
+                crate::dock::registry::register_panel(cx, name, move |_, _, cx| {
+                    Arc::new(MeasuredPanel::new(name, cx)) as Arc<dyn PanelView>
+                });
+            }
+            let center = MeasuredPanel::new("min-center", cx);
+            let right = MeasuredPanel::new("min-right", cx);
+            let bottom = MeasuredPanel::new("min-bottom", cx);
+            area.update(cx, |area, cx| {
+                area.set_panel_minimum("min-center", size(px(350.), px(200.)), cx);
+                area.set_panel_minimum("min-right", size(px(300.), px(100.)), cx);
+                area.set_panel_minimum("min-bottom", size(px(200.), px(180.)), cx);
+                area.set_center(DockLayout::tabs().panel(center), window, cx);
+                area.set_dock(
+                    DockPlacement::Right,
+                    DockLayout::tabs().panel(right),
+                    window,
+                    cx,
+                );
+                area.set_dock(
+                    DockPlacement::Bottom,
+                    DockLayout::tabs().panel(bottom),
+                    window,
+                    cx,
+                );
+                area.set_dock_size(DockPlacement::Right, px(100.), window, cx);
+                area.set_dock_size(DockPlacement::Bottom, px(100.), window, cx);
+                let saved = area.dump(cx);
+                area.load(saved, window, cx).unwrap();
+            });
+        });
+        draw_frames(cx, 4);
+        assert!(cx.debug_bounds("min-right").unwrap().size.width >= px(299.));
+        assert!(cx.debug_bounds("min-bottom").unwrap().size.height >= px(179.));
+        cx.update(|window, cx| {
+            area.update(cx, |area, cx| {
+                area.resize_dock(
+                    DockPlacement::Right,
+                    gpui::point(px(1.), px(0.)),
+                    window,
+                    cx,
+                );
+            });
+        });
+        draw_frames(cx, 3);
+        assert!(cx.debug_bounds("min-center").unwrap().size.width >= px(349.));
+        cx.update(|window, cx| {
+            area.update(cx, |area, cx| {
+                let bottom = area.bounds.bottom();
+                area.resize_dock(
+                    DockPlacement::Bottom,
+                    gpui::point(px(0.), bottom - px(160.)),
+                    window,
+                    cx,
+                );
+                area.end_dock_resize(DockPlacement::Bottom, window, cx);
+                assert!(area.is_dock_open(DockPlacement::Bottom));
+                assert_eq!(area.dock_size(DockPlacement::Bottom), Some(px(180.)));
+            });
+        });
+        draw_frames(cx, 3);
+        cx.simulate_resize(size(px(500.), px(250.)));
+        draw_frames(cx, 5);
+        let center = cx.debug_bounds("min-center").unwrap();
+        let right = cx.debug_bounds("min-right").unwrap();
+        let bottom = cx.debug_bounds("min-bottom").unwrap();
+        assert!(center.size.width + right.size.width <= px(501.));
+        assert!(center.size.height + bottom.size.height <= px(251.));
+        cx.simulate_resize(size(px(1000.), px(700.)));
+        draw_frames(cx, 5);
+        cx.update(|window, cx| {
+            area.update(cx, |area, cx| {
+                let bottom = area.bounds.bottom();
+                area.resize_dock(
+                    DockPlacement::Bottom,
+                    gpui::point(px(0.), bottom - px(30.)),
+                    window,
+                    cx,
+                );
+                area.end_dock_resize(DockPlacement::Bottom, window, cx);
+                assert!(!area.is_dock_open(DockPlacement::Bottom));
+            });
+        });
     }
 
     /// Switching a tab edits one group, yet `commit` reconciles every

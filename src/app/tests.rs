@@ -872,6 +872,59 @@ fn dock_views_can_be_closed_reopened_and_reset(cx: &mut gpui_kit::TestAppContext
 }
 
 #[gpui_kit::test]
+fn panel_title_bar_buttons_maximize_restore_and_close(cx: &mut gpui_kit::TestAppContext) {
+    use gpui_kit::{Modifiers, MouseButton};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        install_theme(cx);
+    });
+    let (app, cx) = cx.add_window_view(WaveApp::new);
+    cx.simulate_resize(gpui_kit::size(px(1400.), px(900.)));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    let maximize = cx
+        .debug_bounds("dock-tab-bar-zoom-control")
+        .expect("panel maximize button")
+        .center();
+    cx.simulate_mouse_down(maximize, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(maximize, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    assert!(app.read_with(cx, |app, cx| app.workspace.area.read(cx).is_zoomed()));
+
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let restore = cx
+        .debug_bounds("dock-tab-bar-zoom-control")
+        .expect("panel restore button")
+        .center();
+    cx.simulate_mouse_down(restore, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(restore, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    assert!(!app.read_with(cx, |app, cx| app.workspace.area.read(cx).is_zoomed()));
+
+    let views_before = app.read_with(cx, |app, cx| {
+        ui::DockView::ALL
+            .into_iter()
+            .filter(|view| app.workspace.contains(*view, cx))
+            .count()
+    });
+    let close = cx
+        .debug_bounds("dock-tab-bar-close-control")
+        .expect("panel close button")
+        .center();
+    cx.simulate_mouse_down(close, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(close, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    let views_after = app.read_with(cx, |app, cx| {
+        ui::DockView::ALL
+            .into_iter()
+            .filter(|view| app.workspace.contains(*view, cx))
+            .count()
+    });
+    assert_eq!(views_after, views_before - 1);
+}
+
+#[gpui_kit::test]
 fn dragging_a_dock_tab_reorders_views(cx: &mut gpui_kit::TestAppContext) {
     use gpui_kit::{Modifiers, MouseButton, point};
 

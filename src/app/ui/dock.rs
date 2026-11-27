@@ -8,7 +8,7 @@ use gpui_kit::component::input::Editor;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::{
     App, Context, Entity, EntityId, EventEmitter, FocusHandle, Focusable, Global, IntoElement,
-    Render, ScrollHandle, Subscription, WeakEntity, Window, div, prelude::*, px, relative,
+    Render, ScrollHandle, Subscription, WeakEntity, Window, div, prelude::*, px, relative, size,
 };
 
 use super::{debugger, memory, overlay};
@@ -63,6 +63,19 @@ impl View {
             Self::Status => "wave.status",
         }
     }
+
+    fn minimum_size(self) -> gpui_kit::Size<gpui_kit::Pixels> {
+        let (width, height) = match self {
+            Self::Code => (320., 180.),
+            Self::Memory => (260., 160.),
+            Self::Overlay => (240., 160.),
+            Self::Cpu => (280., 100.),
+            Self::Registers => (400., 220.),
+            Self::Ship => (400., 330.),
+            Self::Status => (200., 100.),
+        };
+        size(px(width), px(height))
+    }
 }
 
 pub(in crate::app) struct Workspace {
@@ -84,6 +97,11 @@ impl Workspace {
     ) -> Self {
         let (area, skin) = DockSkin::dock_area("workspace", Some(1), window, cx);
         skin.set_close_button_visible(true, cx);
+        area.update(cx, |area, cx| {
+            for view in View::ALL {
+                area.set_panel_minimum(view.name(), view.minimum_size(), cx);
+            }
+        });
         if cx.try_global::<WorkspaceRegistry>().is_none() {
             cx.set_global(WorkspaceRegistry {
                 panels: HashMap::new(),
