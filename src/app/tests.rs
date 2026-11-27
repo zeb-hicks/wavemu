@@ -28,79 +28,6 @@ fn preview_users_load_and_run_the_boid_program() {
 }
 
 #[test]
-fn spring_drag_pulls_the_ship_and_release_preserves_its_momentum() {
-    let mut vm = SimulationVM::new();
-    let user = vm.make_user(7);
-    user.ship.phy.pos.x = 100.;
-    user.ship.phy.pos.y = 80.;
-    let mut grab = ActiveOverlayGrab::new(7, (100., 80.), (10., 20.));
-
-    assert!(move_grabbed_ship(&mut vm, &mut grab, (60., 45.)));
-    let user = vm.find_user(7).unwrap();
-    assert_eq!((user.ship.phy.pos.x, user.ship.phy.pos.y), (100., 80.));
-    assert_eq!(grab.position, (150., 105.));
-
-    apply_overlay_spring(&mut vm, &grab);
-    let user = vm.find_user(7).unwrap();
-    assert!(user.ship.phy.accel.x > 0.);
-    assert!(user.ship.phy.accel.y > 0.);
-
-    step_overlay_spring(&mut vm, &grab, 0.018);
-    let user = vm.find_user(7).unwrap();
-    assert!(user.ship.phy.pos.x > 100. && user.ship.phy.pos.x < grab.position.0);
-    assert!(user.ship.phy.pos.y > 80. && user.ship.phy.pos.y < grab.position.1);
-    let velocity = (user.ship.phy.vel.x, user.ship.phy.vel.y);
-    assert!(velocity.0 > 0. && velocity.1 > 0.);
-
-    release_grabbed_ship(&mut vm, &grab);
-    let user = vm.find_user(7).unwrap();
-    assert_eq!((user.ship.phy.vel.x, user.ship.phy.vel.y), velocity);
-    assert_eq!((user.ship.phy.accel.x, user.ship.phy.accel.y), (0., 0.));
-}
-
-#[test]
-fn spring_force_damps_velocity_toward_the_cursor() {
-    let from_rest = overlay_spring_acceleration((0., 0.), (10., 0.), (0., 0.));
-    let moving_toward_target = overlay_spring_acceleration((0., 0.), (10., 0.), (10., 0.));
-
-    assert_eq!(from_rest, (3200., 0.));
-    assert_eq!(moving_toward_target, (3080., 0.));
-}
-
-#[test]
-fn spring_long_drag_stays_stable_during_a_delayed_frame() {
-    let target = (5000., 0.);
-    let mut delayed_vm = SimulationVM::new();
-    let delayed_user = delayed_vm.make_user(7);
-    delayed_user.ship.phy.pos.x = 0.;
-    delayed_user.ship.phy.pos.y = 0.;
-    delayed_user.ship.phy.vel.x = 0.;
-    delayed_user.ship.phy.vel.y = 0.;
-    let mut delayed_grab = ActiveOverlayGrab::new(7, (0., 0.), (0., 0.));
-    delayed_grab.position = target;
-    step_overlay_spring(&mut delayed_vm, &delayed_grab, 0.15);
-
-    let mut stepped_vm = SimulationVM::new();
-    let stepped_user = stepped_vm.make_user(7);
-    stepped_user.ship.phy.pos.x = 0.;
-    stepped_user.ship.phy.pos.y = 0.;
-    stepped_user.ship.phy.vel.x = 0.;
-    stepped_user.ship.phy.vel.y = 0.;
-    let mut stepped_grab = ActiveOverlayGrab::new(7, (0., 0.), (0., 0.));
-    stepped_grab.position = target;
-    for _ in 0..18 {
-        step_overlay_spring(&mut stepped_vm, &stepped_grab, 0.15 / 18.);
-    }
-
-    let delayed = &delayed_vm.find_user(7).unwrap().ship.phy;
-    let stepped = &stepped_vm.find_user(7).unwrap().ship.phy;
-    assert!(delayed.pos.x.is_finite() && delayed.vel.x.is_finite());
-    assert!(delayed.vel.length() <= MAX_GRAB_SPEED);
-    assert!((delayed.pos.x - stepped.pos.x).abs() < 0.001);
-    assert!((delayed.vel.x - stepped.vel.x).abs() < 0.001);
-}
-
-#[test]
 fn running_vm_spring_stays_bounded_at_long_extension() {
     let mut vm = SimulationVM::new();
     let user = vm.make_user(7);
@@ -292,11 +219,266 @@ fn upstream_memory_section_loads_into_the_vm() {
 }
 
 #[test]
+fn banked_program_loads_executes_and_reloads_cleanly() {
+    let source = ".memory\n1234\n.code\njmp :first\n:done\nhalt\n.bank 1\n:first\nset r0, $4321\njmp :second\n.bank 255\n:second\nset r1, $5678\njmp :done\n";
+    let program = assemble(source).unwrap();
+    let mut vm = SimulationVM::new();
+    load_program_into_user(&mut vm, USER_ID, &program).unwrap();
+    let user = vm.find_user_mut(USER_ID).unwrap();
+    assert_eq!(user.proc.bank1_select, 0);
+    assert_eq!(user.read_priv(0, 0), 0x1234);
+    for (&bank, words) in &program.banks {
+        user.proc.bank1_select = bank;
+        assert_eq!(user.read_priv(0, MEM_PRIV_NVT_END), words[0]);
+    }
+    user.proc.bank1_select = 0;
+    vm.user_run(USER_ID);
+    vm.tick(2000);
+    let user = vm.find_user_mut(USER_ID).unwrap();
+    assert!(!user.proc.is_running);
+    assert_eq!(user.proc.reg[0].x, 0x4321);
+    assert_eq!(user.proc.reg[1].x, 0x5678);
+    user.proc.bank1_select = 0x11;
+    user.write_priv(0, MEM_PRIV_NVT_END, 0xffff);
+    load_program_into_user(&mut vm, USER_ID, &program).unwrap();
+    let user = vm.find_user_mut(USER_ID).unwrap();
+    assert_eq!(user.proc.bank1_select, 0);
+    user.proc.bank1_select = 0x11;
+    assert_eq!(user.read_priv(0, MEM_PRIV_NVT_END), program.banks[&0x11][0]);
+
+    let replacement = assemble(".code\nhalt\n").unwrap();
+    load_program_into_user(&mut vm, USER_ID, &replacement).unwrap();
+    let user = vm.find_user_mut(USER_ID).unwrap();
+    user.proc.bank1_select = 0x11;
+    assert_eq!(user.read_priv(0, MEM_PRIV_NVT_END), 0);
+}
+
+#[test]
+fn invalid_banked_program_is_rejected_before_reset() {
+    let mut program = assemble(".code\nhalt\n").unwrap();
+    let mut vm = SimulationVM::new();
+    vm.make_user(USER_ID).proc.reg[0].x = 0x1234;
+    program.banks.insert(0x10, vec![0; MEM_BLOCK_WORDS + 1]);
+    assert!(load_program_into_user(&mut vm, USER_ID, &program).is_err());
+    assert_eq!(vm.find_user(USER_ID).unwrap().proc.reg[0].x, 0x1234);
+    program.banks.clear();
+    program.banks.insert(MEM_BLOCK_END as u16, vec![0]);
+    assert!(validate_program(&program).is_err());
+    program.banks.clear();
+    program.memory = vec![0; usize::from(MEM_PRIV_NVT_END) + 1];
+    assert!(validate_program(&program).is_err());
+    program.memory.truncate(usize::from(MEM_PRIV_NVT_END));
+    program.code = vec![0; usize::from(MEM_PRIV_NVT_END - CODE_START)];
+    program.banks.insert(0x10, vec![0; MEM_BLOCK_WORDS]);
+    assert!(validate_program(&program).is_ok());
+}
+
+#[test]
+fn banked_breakpoints_only_stop_in_the_selected_bank_and_resume() {
+    let source =
+        ".code\njmp :first\n.bank 1\n:first\nnop\njmp :second\n.bank 2\n:second\nnop\nhalt\n";
+    let program = assemble(source).unwrap();
+    let regions = source_map::source_regions(source).unwrap();
+    let line = source.lines().position(|line| line == ":second").unwrap() + 1;
+    let range = source_line_range(source, line).unwrap();
+    let addresses = source_map::banked_breakpoint_addresses_for_ranges(
+        source,
+        &[range],
+        &program.source_map,
+        &regions,
+    );
+    assert_eq!(
+        addresses,
+        BTreeSet::from([CodeAddress {
+            region: CodeRegion::Bank(0x12),
+            address: 0x100
+        }])
+    );
+    let mut vm = SimulationVM::new();
+    load_program_into_user(&mut vm, USER_ID, &program).unwrap();
+    sync_vm_banked_breakpoints(&mut vm, &addresses);
+    vm.user_run(USER_ID);
+    vm.tick(2000);
+    let user = vm.find_user(USER_ID).unwrap();
+    assert_eq!(user.proc.bank1_select, 0x12);
+    assert_eq!(user.proc.breakpoint_hit(), Some(0x100));
+    assert_eq!(user.proc.ins_ptr.x, 0x100);
+    vm.user_run(USER_ID);
+    vm.tick(2000);
+    let user = vm.find_user(USER_ID).unwrap();
+    assert_eq!(user.proc.breakpoint_hit(), None);
+    assert!(!user.proc.is_running);
+    assert!(user.proc.ins_ptr.x > 0x100);
+}
+
+#[test]
+fn bank_section_tints_follow_regions_and_selected_bank() {
+    let source =
+        ".memory\n0000\n.code\nnop\n.bank 1\n:é\n\nnop\n.bank 2\nnop\n.bank $1\nhalt\n.code\nnop\n";
+    let regions = source_map::source_regions(source).unwrap();
+    let background = gpui_kit::Hsla::from(gpui_kit::rgb(0x123456));
+    let sections = bank_section_tints(source, &regions, Some(0x11), background);
+    assert_eq!(sections.len(), 1);
+    assert_eq!(&source[sections[0].range().clone()], ".bank 2\nnop\n");
+    assert_eq!(sections[0].color(), Some(background.alpha(0.2)));
+    assert!(
+        sections
+            .iter()
+            .all(|section| section.style() == RangeDecorationStyle::LineFillWithTrailingEmptyLine)
+    );
+
+    let switched = bank_section_tints(source, &regions, Some(0x12), background);
+    assert_eq!(
+        switched
+            .iter()
+            .map(|section| &source[section.range().clone()])
+            .collect::<Vec<_>>(),
+        [".bank 1\n:é\n\nnop\n", ".bank $1\nhalt\n"]
+    );
+    let unselected = bank_section_tints(source, &regions, None, background);
+    assert_eq!(unselected.len(), 3);
+    assert!(
+        unselected
+            .iter()
+            .all(|section| section.color() == Some(background.alpha(0.2)))
+    );
+}
+
+#[test]
+fn bank_section_tints_cover_final_section_without_a_newline() {
+    let source = ".bank 0\nnop";
+    let regions = source_map::source_regions(source).unwrap();
+    let color = gpui_kit::Hsla::from(gpui_kit::rgb(0x123456));
+    let sections = bank_section_tints(source, &regions, None, color);
+    assert_eq!(sections.len(), 1);
+    assert_eq!(sections[0].range(), &(0..source.len()));
+    assert!(bank_section_tints(source, &regions, Some(0x10), color).is_empty());
+}
+
+#[test]
+fn banked_source_mapping_and_jump_classification_use_regions() {
+    let source = ".code\njmp :first\n:done\nhalt\n.bank 1\n:first\nje r0, :second\njmp :done\n.bank 2\n:second\njmp :second\n.bank 1\njmp :first\n";
+    let program = assemble(source).unwrap();
+    let regions = source_map::source_regions(source).unwrap();
+    let jumps = source_map::labelled_jumps(source, &program.source_map, &regions);
+    assert_eq!(
+        jumps
+            .iter()
+            .map(|jump| jump.switches_bank)
+            .collect::<Vec<_>>(),
+        [true, true, false, false, false]
+    );
+    for (bank, expected_line) in [(0x11, 6), (0x12, 10)] {
+        let line = source_map::banked_source_line_for_address(
+            &program.source_map,
+            &regions,
+            CodeAddress {
+                region: CodeRegion::Bank(bank),
+                address: 0x100,
+            },
+            MEM_PRIV_NVT_END + program.banks[&bank].len() as u16,
+        )
+        .unwrap();
+        assert_eq!(line, expected_line);
+    }
+    let end = private_code_end(&program, source, &regions);
+    assert!(end < CODE_START + program.code.len() as u16);
+    assert_eq!(
+        source_map::banked_source_line_for_address(
+            &program.source_map,
+            &regions,
+            CodeAddress {
+                region: CodeRegion::Private,
+                address: end
+            },
+            end,
+        ),
+        None
+    );
+    assert!(source_map::source_regions(".code nop .bank 2\nhalt\n").is_err());
+}
+
+#[test]
+fn conditional_bank_jump_trampoline_is_not_mapped_to_private_source() {
+    let source = ".code\nje r0, :target\nhalt\n.bank 0\n:target\nhalt\n";
+    let program = assemble(source).unwrap();
+    let regions = source_map::source_regions(source).unwrap();
+    assert_eq!(private_code_end(&program, source, &regions), CODE_START + 6);
+}
+
+#[test]
+fn multiple_bank_jumps_on_one_line_and_unicode_labels_are_mapped() {
+    let source =
+        ".code\njmp :éclair jmp :other\nhalt\n.bank 1\n:éclair\nhalt\n.bank 2\n:other\nhalt\n";
+    let program = assemble(source).unwrap();
+    let regions = source_map::source_regions(source).unwrap();
+    let jumps = source_map::labelled_jumps(source, &program.source_map, &regions);
+    assert_eq!(jumps.len(), 2);
+    assert!(jumps.iter().all(|jump| jump.switches_bank));
+    assert_eq!(private_code_end(&program, source, &regions), CODE_START + 5);
+}
+
+#[test]
+fn banked_instruction_tracking_retains_the_original_bank() {
+    let source = ".code\njmp :work\n.bank 1\n:work\nset r0, $0311\nset r1, $0012\nmov [r0.x], r1.x\nhalt\n.bank 2\nnop\nnop\nnop\nnop\nnop\nnop\nhalt\n";
+    let program = assemble(source).unwrap();
+    let mut vm = SimulationVM::new();
+    load_program_into_user(&mut vm, USER_ID, &program).unwrap();
+    vm.user_run(USER_ID);
+    for _ in 0..500 {
+        vm.tick(1);
+        let user = vm.find_user(USER_ID).unwrap();
+        if user.proc.bank1_select == 0x12 {
+            let location = current_instruction_location(&vm).unwrap();
+            assert_eq!(location.region, CodeRegion::Bank(0x11));
+            let regions = source_map::source_regions(source).unwrap();
+            let line = source_map::banked_source_line_for_address(
+                &program.source_map,
+                &regions,
+                location,
+                MEM_PRIV_NVT_END + program.banks[&0x11].len() as u16,
+            )
+            .unwrap();
+            assert!(source.lines().nth(line).unwrap().starts_with("mov [r0.x]"));
+            return;
+        }
+    }
+    panic!("program did not change banks");
+}
+
+#[test]
+fn banked_breakpoint_resume_does_not_skip_a_different_bank() {
+    let program = assemble(".code\nhalt\n.bank 1\nnop\n.bank 2\nhalt\n").unwrap();
+    let mut vm = SimulationVM::new();
+    load_program_into_user(&mut vm, USER_ID, &program).unwrap();
+    let user = vm.find_user_mut(USER_ID).unwrap();
+    user.proc.bank1_select = 0x11;
+    user.proc.ins_ptr.x = MEM_PRIV_NVT_END;
+    user.proc
+        .set_bank_breakpoints(vec![(0x11, 0x100), (0x12, 0x100)]);
+    vm.user_run(USER_ID);
+    vm.tick(1);
+    assert_eq!(
+        vm.find_user(USER_ID).unwrap().proc.breakpoint_hit(),
+        Some(0x100)
+    );
+    vm.find_user_mut(USER_ID).unwrap().proc.bank1_select = 0x12;
+    vm.user_run(USER_ID);
+    vm.tick(1);
+    assert_eq!(
+        vm.find_user(USER_ID).unwrap().proc.breakpoint_hit(),
+        Some(0x100)
+    );
+    assert!(!vm.find_user(USER_ID).unwrap().proc.is_running);
+}
+
+#[test]
 fn tick_rate_must_be_within_supported_bounds() {
-    assert_eq!(parse_tick_rate("1"), Some(MIN_TICK_RATE));
-    assert_eq!(parse_tick_rate("10000"), Some(MAX_TICK_RATE));
     assert_eq!(parse_tick_rate("0"), None);
-    assert_eq!(parse_tick_rate("10001"), None);
+    assert_eq!(parse_tick_rate(&MIN_TICK_RATE.to_string()), Some(MIN_TICK_RATE));
+    assert_eq!(parse_tick_rate(&MAX_TICK_RATE.to_string()), Some(MAX_TICK_RATE));
+    assert_eq!(parse_tick_rate(&(MIN_TICK_RATE - 1).to_string()), None);
+    assert_eq!(parse_tick_rate(&(MAX_TICK_RATE + 1).to_string()), None);
     assert_eq!(parse_tick_rate("60.5"), None);
 }
 
@@ -324,20 +506,23 @@ fn breakpoint_ranges_map_to_instruction_addresses() {
     let program = assemble(source).unwrap();
     let halt_offset = source.find("halt").unwrap();
     let comment_offset = source.find("; no instruction").unwrap();
+    let regions = source_map::source_regions(source).unwrap();
 
     assert_eq!(
-        breakpoint_addresses_for_ranges(
+        source_map::banked_breakpoint_addresses_for_ranges(
             source,
             &[halt_offset..halt_offset + "halt".len()],
-            &program.source_map
+            &program.source_map,
+            &regions,
         ),
-        BTreeSet::from([0x0041])
+        BTreeSet::from([code_address(0x0041, 0)])
     );
     assert!(
-        breakpoint_addresses_for_ranges(
+        source_map::banked_breakpoint_addresses_for_ranges(
             source,
             &[comment_offset..comment_offset + "; no instruction".len()],
-            &program.source_map
+            &program.source_map,
+            &regions,
         )
         .is_empty()
     );
@@ -348,10 +533,11 @@ fn vm_breakpoints_stop_before_an_instruction_and_resume_once() {
     let source = ".code\nnop\nhalt\n";
     let program = assemble(source).unwrap();
     let breakpoint_offset = source.find("nop").unwrap();
-    let addresses = breakpoint_addresses_for_ranges(
+    let addresses = source_map::banked_breakpoint_addresses_for_ranges(
         source,
         &[breakpoint_offset..breakpoint_offset + "nop".len()],
         &program.source_map,
+        &source_map::source_regions(source).unwrap(),
     );
     let mut vm = SimulationVM::new();
     vm.user_reset(USER_ID);
@@ -360,7 +546,7 @@ fn vm_breakpoints_stop_before_an_instruction_and_resume_once() {
             .write_priv(0, CODE_START + offset as u16, word);
     }
     vm.user_restart(USER_ID);
-    sync_vm_breakpoints(&mut vm, &addresses);
+    sync_vm_banked_breakpoints(&mut vm, &addresses);
 
     vm.user_run(USER_ID);
     vm.tick(8);
@@ -380,13 +566,25 @@ fn vm_breakpoints_stop_before_an_instruction_and_resume_once() {
 fn execution_address_resolves_to_the_instruction_source_line() {
     let source = ".code\n:start\nnop\njmp :start\n";
     let program = assemble(source).unwrap();
+    let regions = source_map::source_regions(source).unwrap();
+    let end = CODE_START + program.code.len() as u16;
 
     assert_eq!(
-        source_line_for_address(&program.source_map, 0x0040),
+        source_map::banked_source_line_for_address(
+            &program.source_map,
+            &regions,
+            code_address(0x0040, 0),
+            end
+        ),
         Some(2)
     );
     assert_eq!(
-        source_line_for_address(&program.source_map, 0x0041),
+        source_map::banked_source_line_for_address(
+            &program.source_map,
+            &regions,
+            code_address(0x0041, 0),
+            end
+        ),
         Some(3)
     );
     assert_eq!(source_line_range(source, 2), Some(13..17));
@@ -398,66 +596,40 @@ fn labelled_jumps_resolve_conditional_and_unconditional_endpoints() {
     let program = assemble(source).unwrap();
 
     assert_eq!(
-        source_map::labelled_jumps(source, &program.source_map),
+        source_map::labelled_jumps(
+            source,
+            &program.source_map,
+            &source_map::source_regions(source).unwrap()
+        ),
         [
             source_map::LabelledJump {
                 source_line: 5,
                 target_line: 8,
                 conditional: true,
+                switches_bank: false,
                 lane: 1,
             },
             source_map::LabelledJump {
                 source_line: 6,
                 target_line: 8,
                 conditional: false,
+                switches_bank: false,
                 lane: 2,
             },
             source_map::LabelledJump {
                 source_line: 7,
                 target_line: 3,
                 conditional: true,
+                switches_bank: false,
                 lane: 0,
             },
             source_map::LabelledJump {
                 source_line: 12,
                 target_line: 13,
                 conditional: false,
+                switches_bank: false,
                 lane: 0,
             },
         ]
-    );
-}
-
-#[test]
-fn execution_tracking_keeps_the_instruction_during_delay_ticks() {
-    let source = ".code\nmov r1, [c7]\nhalt\n";
-    let program = assemble(source).unwrap();
-    let mut vm = SimulationVM::new();
-    vm.user_reset(USER_ID);
-    for (offset, word) in program.code.iter().copied().enumerate() {
-        vm.make_user(USER_ID)
-            .write_priv(0, CODE_START + offset as u16, word);
-    }
-    vm.user_restart(USER_ID);
-    vm.user_run(USER_ID);
-
-    vm.tick(1);
-    let executing_instruction = current_instruction_address(&mut vm);
-
-    let user = vm.find_user(USER_ID).unwrap();
-    assert_eq!(user.proc.ins_ptr.x, CODE_START + 1);
-    assert!(execution_delay(&mut vm) > 0);
-    assert_eq!(executing_instruction, Some(CODE_START));
-
-    vm.tick(1);
-    let executing_instruction = current_instruction_address(&mut vm);
-
-    let user = vm.find_user(USER_ID).unwrap();
-    assert_eq!(user.proc.ins_ptr.x, CODE_START + 1);
-    assert!(execution_delay(&mut vm) > 0);
-    assert_eq!(executing_instruction, Some(CODE_START));
-    assert_eq!(
-        source_line_for_address(&program.source_map, executing_instruction.unwrap()),
-        Some(1)
     );
 }

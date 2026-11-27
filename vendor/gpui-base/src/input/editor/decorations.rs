@@ -17,6 +17,8 @@ pub enum RangeDecorationStyle {
     Underline,
     /// Fill every visual row touched by the range across the editor content.
     LineFill,
+    /// Also fill the final empty row when the range ends at a newline at EOF.
+    LineFillWithTrailingEmptyLine,
     /// Draw a continuous one-pixel frame around the visual range.
     #[default]
     Frame,

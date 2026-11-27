@@ -224,7 +224,9 @@ fn section_declaration(bytes: &[u8], dot: usize) -> Option<(usize, Section)> {
     let end = identifier_end(bytes, name_start);
     let section = match &bytes[name_start..end] {
         name if name.eq_ignore_ascii_case(b"memory") => Section::Memory,
-        name if name.eq_ignore_ascii_case(b"code") => Section::Code,
+        name if name.eq_ignore_ascii_case(b"code") || name.eq_ignore_ascii_case(b"bank") => {
+            Section::Code
+        }
         _ => return None,
     };
     Some((end, section))
@@ -497,6 +499,21 @@ mod tests {
         assert_eq!(highlighted_token(source, &highlights, "c7"), Some("number"));
         assert_eq!(highlighted_token(source, &highlights, "r1"), Some("type"));
         assert_eq!(highlighted_token(source, &highlights, "c6"), Some("type"));
+    }
+
+    #[test]
+    fn bank_section_restores_code_highlighting() {
+        let source = ".memory\n0001\n.bank 2\nmov r0, c6\n";
+        let highlights = tokenize(source);
+        assert_eq!(
+            highlighted_token(source, &highlights, ".bank"),
+            Some("keyword")
+        );
+        assert_eq!(
+            highlighted_token(source, &highlights, "mov"),
+            Some("keyword")
+        );
+        assert_eq!(highlighted_token(source, &highlights, "r0"), Some("type"));
     }
 
     #[test]

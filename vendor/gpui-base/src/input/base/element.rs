@@ -1441,6 +1441,19 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 visible_spans.push(offset..end);
             }
         }
+        for &row in &last_layout.visible_buffer_lines {
+            let start = state.text.line_start_offset(row);
+            if start == state.text.line_end_offset(row) {
+                if state.text.char_at(start) == Some('\n') {
+                    visible_spans.push(start..start + 1);
+                } else if start == state.text.len()
+                    && start > 0
+                    && state.text.char_at(start - 1) == Some('\n')
+                {
+                    visible_spans.push(start - 1..start);
+                }
+            }
+        }
         for decoration in state.extras.range_decorations(&visible_spans) {
             match decoration.style() {
                 RangeDecorationStyle::Fill => {
@@ -1453,7 +1466,8 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                         fills.push((path, color));
                     }
                 }
-                RangeDecorationStyle::LineFill => {
+                RangeDecorationStyle::LineFill
+                | RangeDecorationStyle::LineFillWithTrailingEmptyLine => {
                     let color = decoration
                         .color()
                         .unwrap_or(state.editor_style.foreground.opacity(0.12));
@@ -1470,7 +1484,20 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                         let start = state.text.line_start_offset(buffer_line);
                         let end = state.text.line_end_offset(buffer_line);
                         let height = line.size(last_layout.line_height).height;
-                        if range.start < end && range.end > start {
+                        let overlaps = if start == end {
+                            range.start <= start && range.end > start
+                        } else {
+                            range.start < end && range.end > start
+                        };
+                        let trailing_empty = decoration.style()
+                            == RangeDecorationStyle::LineFillWithTrailingEmptyLine
+                            && start == end
+                            && start == state.text.len()
+                            && range.start < start
+                            && range.end == start
+                            && start > 0
+                            && state.text.char_at(start - 1) == Some('\n');
+                        if overlaps || trailing_empty {
                             let top = bounds.origin.y + y;
                             let bottom = top + height;
                             let mut builder = gpui::PathBuilder::fill();
@@ -7016,6 +7043,57 @@ mod tests {
             );
             assert_eq!(fills.len(), 1);
             assert_eq!(frames.len(), 1);
+        });
+    }
+
+    #[gpui::test]
+    fn section_line_fill_covers_empty_rows_and_only_opted_in_trailing_row(cx: &mut TestAppContext) {
+        let text = ".bank 1\n\nnop\n.code\n";
+        let (editor, window) = decoration_editor(cx, text, false);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, cx| {
+            let collection = editor.update(cx, |state, cx| {
+                state.create_range_decorations_collection(Vec::new(), cx)
+            });
+            let count_fills = |window: &mut Window, cx: &mut App| {
+                window.draw(cx).clear(cx);
+                let state = editor.read(cx);
+                let layout = state.last_layout.as_ref().unwrap();
+                TextElement::new(editor.clone())
+                    .layout_range_decorations(
+                        layout,
+                        &state.input_bounds,
+                        window,
+                        state.input_bounds,
+                        cx,
+                    )
+                    .0
+                    .len()
+            };
+
+            collection.set(
+                vec![
+                    RangeDecoration::new(0..text.find(".code").unwrap())
+                        .with_style(RangeDecorationStyle::LineFillWithTrailingEmptyLine),
+                ],
+                cx,
+            );
+            assert_eq!(count_fills(window, cx), 3);
+            collection.set(
+                vec![
+                    RangeDecoration::new(0..text.len()).with_style(RangeDecorationStyle::LineFill),
+                ],
+                cx,
+            );
+            assert_eq!(count_fills(window, cx), 4);
+            collection.set(
+                vec![
+                    RangeDecoration::new(0..text.len())
+                        .with_style(RangeDecorationStyle::LineFillWithTrailingEmptyLine),
+                ],
+                cx,
+            );
+            assert_eq!(count_fills(window, cx), 5);
         });
     }
 

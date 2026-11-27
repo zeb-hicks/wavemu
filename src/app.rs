@@ -13,8 +13,13 @@ use gpui_kit::base::input::{
 };
 use gpui_kit::component::Theme;
 use gpui_kit::component::input::{EditorState, InputState};
-use gpui_kit::{App, Context, Entity, PathPromptOptions, Subscription, Window, prelude::*, px};
-use meivm2::{SimulationVM, VMAccessPriv};
+use gpui_kit::{
+    App, Context, Entity, Hsla, PathPromptOptions, Subscription, Window, prelude::*, px,
+};
+use meivm2::{
+    MEM_BLOCK_END, MEM_BLOCK_START, MEM_BLOCK_WORDS, MEM_PRIV_NVT_END, MemoryBlock, SimulationVM,
+    VMAccessPriv,
+};
 use waveasm::{AssembledProgram, AssemblyDiagnostic, assemble, assemble_with_diagnostics};
 
 mod diagnostics;
@@ -24,9 +29,9 @@ mod theme;
 mod ui;
 
 use diagnostics::{compiler_diagnostics, compiler_error_underlines, compiler_range_highlights};
-use source_map::{breakpoint_addresses_for_ranges, source_line_for_address, source_line_range};
+use source_map::{CodeAddress, CodeRegion, source_line_range};
 
-const SAMPLE: &str = include_str!("../examples/sample.w2s");
+const SAMPLE: &str = include_str!("../examples/banks.w2s");
 const BOIDS_SAMPLE: &str = include_str!("../examples/boids.w2s");
 const USER_ID: u64 = 0;
 const CODE_START: u16 = 0x0040;
@@ -97,6 +102,8 @@ pub(crate) struct WaveApp {
     editor: Entity<EditorState>,
     breakpoint_decorations: GutterDecorationCollection,
     jump_decorations: GutterDecorationCollection,
+    bank_section_decorations: RangeDecorationCollection,
+    tinted_bank: Option<u16>,
     execution_line_decorations: RangeDecorationCollection,
     execution_gutter_decorations: GutterDecorationCollection,
     compiler_range_highlights: RangeDecorationCollection,
@@ -106,8 +113,10 @@ pub(crate) struct WaveApp {
     tick_rate_input: Entity<InputState>,
     tick_rate: u32,
     vm: Box<SimulationVM>,
-    executing_instruction: Option<u16>,
+    executing_instruction: Option<CodeAddress>,
     program: Option<AssembledProgram>,
+    source_regions: Vec<Option<CodeRegion>>,
+    private_code_end: u16,
     pending_auto_program: Option<(AssembledProgram, String)>,
     loaded_source: Option<String>,
     current_file: Option<PathBuf>,
@@ -144,6 +153,7 @@ impl WaveApp {
         let (
             breakpoint_decorations,
             jump_decorations,
+            bank_section_decorations,
             execution_line_decorations,
             execution_gutter_decorations,
             compiler_range_highlights,
@@ -154,12 +164,14 @@ impl WaveApp {
             let breakpoints = state.create_gutter_decorations_collection(Vec::new(), cx);
             let jumps = state.create_gutter_decorations_collection(Vec::new(), cx);
             state.set_gutter_decorations_after_line_numbers_width(jump_gutter_width(0), cx);
+            let bank_sections = state.create_range_decorations_collection(Vec::new(), cx);
             let execution_line = state.create_range_decorations_collection(Vec::new(), cx);
             let compiler_highlights = state.create_range_decorations_collection(Vec::new(), cx);
             let compiler_underlines = state.create_range_decorations_collection(Vec::new(), cx);
             (
                 breakpoints,
                 jumps,
+                bank_sections,
                 execution_line,
                 execution_gutter,
                 compiler_highlights,
@@ -195,6 +207,7 @@ impl WaveApp {
         let editor_change_subscription =
             cx.subscribe(&editor, move |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
+                    this.update_bank_section_tints(cx);
                     this.update_execution_line(cx);
                     changed_underlines.clear(cx);
                     changed_highlights.clear(cx);
@@ -215,6 +228,8 @@ impl WaveApp {
             editor,
             breakpoint_decorations,
             jump_decorations,
+            bank_section_decorations,
+            tinted_bank: None,
             execution_line_decorations,
             execution_gutter_decorations,
             compiler_range_highlights,
@@ -226,6 +241,8 @@ impl WaveApp {
             vm: SimulationVM::new(),
             executing_instruction: None,
             program: None,
+            source_regions: Vec::new(),
+            private_code_end: CODE_START,
             pending_auto_program: None,
             loaded_source: None,
             current_file: None,
@@ -244,6 +261,7 @@ impl WaveApp {
             status: "Edit the sample, then assemble and load it.".to_owned(),
         };
         populate_preview_users(&mut app.vm);
+        app.update_bank_section_tints(cx);
         app.compile_and_load(cx);
         app
     }
@@ -431,17 +449,29 @@ impl WaveApp {
         match assemble_with_diagnostics(&source) {
             Ok(program) => {
                 self.update_compiler_diagnostics(&source, &[], cx);
-                self.update_jump_decorations(&source, &program, cx);
-                if program.code.len() > (0x0100 - CODE_START) as usize {
-                    self.status = "Program exceeds the 192-word private code region.".to_owned();
+                let regions = match source_map::source_regions(&source) {
+                    Ok(regions) => regions,
+                    Err(error) => {
+                        self.pending_auto_program = None;
+                        self.clear_jump_decorations(cx);
+                        self.status = error;
+                        cx.notify();
+                        return;
+                    }
+                };
+                self.update_jump_decorations(&source, &program, &regions, cx);
+                if let Err(error) = validate_program(&program) {
+                    self.pending_auto_program = None;
+                    self.status = error;
                 } else if load_while_running || self.run_state != VmRunState::Running {
                     self.load_compiled_program(program, source, cx);
                 } else {
                     self.pending_auto_program = Some((program.clone(), source));
                     self.status = format!(
-                        "Assembled {} code words and {} memory words; halt the CPU to load.",
+                        "Assembled {} code words, {} memory words and {} banks; halt the CPU to load.",
                         program.code.len(),
-                        program.memory.len()
+                        program.memory.len(),
+                        program.banks.len()
                     );
                 }
             }
@@ -487,11 +517,11 @@ impl WaveApp {
         &mut self,
         source: &str,
         program: &AssembledProgram,
+        regions: &[Option<CodeRegion>],
         cx: &mut Context<Self>,
     ) {
-        let conditional_color = theme::jump_conditional_color();
-        let unconditional_color = theme::jump_unconditional_color(cx);
-        let jumps = source_map::labelled_jumps(source, &program.source_map);
+        let jump_colors = theme::Palette::from_global(cx).jump_arrows;
+        let jumps = source_map::labelled_jumps(source, &program.source_map, regions);
         let lane_count = jumps
             .iter()
             .map(|jump| jump.lane + 1)
@@ -503,11 +533,7 @@ impl WaveApp {
             .filter_map(|jump| {
                 let source_range = source_line_range(source, jump.source_line)?;
                 let target_range = source_line_range(source, jump.target_line)?;
-                let color = if jump.conditional {
-                    conditional_color
-                } else {
-                    unconditional_color
-                };
+                let color = jump_colors.color(jump.conditional, jump.switches_bank);
                 let (first, last) = if jump.source_line <= jump.target_line {
                     (&source_range, &target_range)
                 } else {
@@ -545,9 +571,10 @@ impl WaveApp {
     ) {
         self.load_program(&program, &source);
         self.status = format!(
-            "Assembled and loaded {} code words and {} memory words.",
+            "Assembled and loaded {} code words, {} memory words and {} banks.",
             program.code.len(),
-            program.memory.len()
+            program.memory.len(),
+            program.banks.len()
         );
         self.program = Some(program);
         self.sync_vm_breakpoints(cx);
@@ -571,7 +598,11 @@ impl WaveApp {
         self.cancel_run();
         self.release_overlay_grab();
         self.executing_instruction = None;
-        load_program_into_user(&mut self.vm, USER_ID, program);
+        load_program_into_user(&mut self.vm, USER_ID, program)
+            .expect("loaded programs have been validated");
+        self.source_regions =
+            source_map::source_regions(source).expect("loaded source regions have been validated");
+        self.private_code_end = private_code_end(program, source, &self.source_regions);
         self.loaded_source = Some(source.to_owned());
         self.run_state = VmRunState::Halted;
     }
@@ -748,16 +779,12 @@ impl WaveApp {
         self.run_generation = self.run_generation.wrapping_add(1);
     }
 
-    fn current_pc(&mut self) -> Option<u16> {
-        self.vm.find_user(USER_ID).map(|user| user.proc.ins_ptr.x)
-    }
-
     fn tick_vm(&mut self, tick_count: usize) {
         self.vm.tick(tick_count);
         if let Some(grab) = self.overlay_grab {
             apply_overlay_spring(&mut self.vm, &grab);
         }
-        self.executing_instruction = current_instruction_address(&mut self.vm);
+        self.executing_instruction = current_instruction_location(&self.vm);
     }
 
     fn release_overlay_grab(&mut self) {
@@ -808,25 +835,67 @@ impl WaveApp {
         execution_delay(&mut self.vm)
     }
 
-    fn breakpoint_addresses(&self, cx: &App) -> BTreeSet<u16> {
+    fn breakpoint_addresses(&self, cx: &App) -> BTreeSet<CodeAddress> {
         let (Some(program), Some(source)) = (&self.program, self.loaded_source.as_deref()) else {
             return BTreeSet::new();
         };
 
         let ranges = self.breakpoint_decorations.get_ranges(cx);
-        breakpoint_addresses_for_ranges(source, &ranges, &program.source_map)
+        source_map::banked_breakpoint_addresses_for_ranges(
+            source,
+            &ranges,
+            &program.source_map,
+            &self.source_regions,
+        )
+        .into_iter()
+        .filter(|location| match location.region {
+            CodeRegion::Private => (CODE_START..self.private_code_end).contains(&location.address),
+            CodeRegion::Bank(bank) => program.banks.get(&bank).is_some_and(|words| {
+                (MEM_PRIV_NVT_END..MEM_PRIV_NVT_END + words.len() as u16)
+                    .contains(&location.address)
+            }),
+        })
+        .collect()
     }
 
     fn sync_vm_breakpoints(&mut self, cx: &App) {
         let addresses = self.breakpoint_addresses(cx);
-        sync_vm_breakpoints(&mut self.vm, &addresses);
+        sync_vm_banked_breakpoints(&mut self.vm, &addresses);
     }
 
     fn vm_breakpoint_hit(&mut self) -> Option<u16> {
         vm_breakpoint_hit(&mut self.vm)
     }
 
+    fn update_bank_section_tints(&mut self, cx: &mut Context<Self>) {
+        let source = self.editor.read(cx).text().to_string();
+        let active_bank = self
+            .vm
+            .find_user(USER_ID)
+            .map(|user| user.proc.bank1_select);
+        self.tinted_bank = active_bank;
+        let regions = match source_map::source_regions(&source) {
+            Ok(regions) => regions,
+            Err(error) => {
+                self.bank_section_decorations.clear(cx);
+                self.status = error;
+                cx.notify();
+                return;
+            }
+        };
+        let theme = Theme::global(cx);
+        let decorations = bank_section_tints(&source, &regions, active_bank, theme.background);
+        self.bank_section_decorations.set(decorations, cx);
+    }
+
     fn update_execution_line(&mut self, cx: &mut Context<Self>) {
+        let active_bank = self
+            .vm
+            .find_user(USER_ID)
+            .map(|user| user.proc.bank1_select);
+        if self.tinted_bank != active_bank {
+            self.update_bank_section_tints(cx);
+        }
         let theme = gpui_kit::component::Theme::global(cx);
         let execution_delay = self.execution_delay();
         let accent_color = theme.primary;
@@ -838,19 +907,30 @@ impl WaveApp {
         let execution_address = if execution_delay > 0 {
             self.executing_instruction
         } else {
-            self.current_pc()
+            self.vm
+                .find_user(USER_ID)
+                .map(|user| code_address(user.proc.ins_ptr.x, user.proc.bank1_select))
         };
         let range = self
             .program
             .as_ref()
             .filter(|_| self.loaded_source.as_deref() == Some(source.as_str()))
             .and_then(|program| {
-                execution_address
-                    .filter(|pc| {
-                        pc.checked_sub(CODE_START)
-                            .is_some_and(|offset| usize::from(offset) < program.code.len())
-                    })
-                    .and_then(|pc| source_line_for_address(&program.source_map, pc))
+                execution_address.and_then(|location| {
+                    let end = match location.region {
+                        CodeRegion::Private => self.private_code_end,
+                        CodeRegion::Bank(bank) => {
+                            let words = program.banks.get(&bank)?;
+                            MEM_PRIV_NVT_END + words.len() as u16
+                        }
+                    };
+                    source_map::banked_source_line_for_address(
+                        &program.source_map,
+                        &self.source_regions,
+                        location,
+                        end,
+                    )
+                })
             })
             .and_then(|line| source_line_range(&source, line));
 
@@ -896,6 +976,40 @@ impl WaveApp {
     }
 }
 
+fn bank_section_tints(
+    source: &str,
+    regions: &[Option<CodeRegion>],
+    active_bank: Option<u16>,
+    background: Hsla,
+) -> Vec<RangeDecoration> {
+    let mut sections: Vec<(u16, std::ops::Range<usize>)> = Vec::new();
+    let mut offset = 0;
+    for (line, region) in source.split_inclusive('\n').zip(regions) {
+        let end = offset + line.len();
+        if let Some(CodeRegion::Bank(bank)) = region {
+            if let Some((_, range)) = sections
+                .last_mut()
+                .filter(|(previous, range)| previous == bank && range.end == offset)
+            {
+                range.end = end;
+            } else {
+                sections.push((*bank, offset..end));
+            }
+        }
+        offset = end;
+    }
+
+    sections
+        .into_iter()
+        .filter(|(bank, _)| Some(*bank) != active_bank)
+        .map(|(_, range)| {
+            RangeDecoration::new(range)
+                .with_style(RangeDecorationStyle::LineFillWithTrailingEmptyLine)
+                .with_color(background.alpha(0.2))
+        })
+        .collect()
+}
+
 fn populate_preview_users(vm: &mut SimulationVM) {
     let program = assemble(BOIDS_SAMPLE).expect("the bundled boids example must assemble");
     let random_state = RandomState::new();
@@ -905,7 +1019,7 @@ fn populate_preview_users(vm: &mut SimulationVM) {
         user.user_color = color;
         user.user_color_loaded = true;
         user.ship.set_color(color);
-        load_program_into_user(vm, user_id, &program);
+        load_program_into_user(vm, user_id, &program).expect("the bundled program must fit");
         vm.user_run(user_id);
     }
 }
@@ -916,8 +1030,34 @@ fn random_user_color(random_state: &RandomState, user_id: u64) -> u32 {
     (hasher.finish() & 0x00ff_ffff) as u32
 }
 
-fn load_program_into_user(vm: &mut SimulationVM, user_id: u64, program: &AssembledProgram) {
+fn validate_program(program: &AssembledProgram) -> Result<(), String> {
+    if program.code.len() > usize::from(MEM_PRIV_NVT_END - CODE_START) {
+        return Err("Program exceeds the 192-word private code region.".to_owned());
+    }
+    if program.memory.len() > usize::from(MEM_PRIV_NVT_END) {
+        return Err("Memory section exceeds the 256-word unbanked region.".to_owned());
+    }
+    for (&bank, words) in &program.banks {
+        if !(MEM_BLOCK_START..MEM_BLOCK_END).contains(&usize::from(bank)) {
+            return Err(format!("Invalid bank ID 0x{bank:04X}."));
+        }
+        if words.len() > MEM_BLOCK_WORDS {
+            return Err(format!(
+                "Bank 0x{bank:04X} exceeds {MEM_BLOCK_WORDS} words."
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn load_program_into_user(
+    vm: &mut SimulationVM,
+    user_id: u64,
+    program: &AssembledProgram,
+) -> Result<(), String> {
+    validate_program(program)?;
     vm.user_reset(user_id);
+    vm.make_user(user_id).mem_blocks.clear();
     for (address, word) in program.memory.iter().copied().enumerate() {
         vm.make_user(user_id).write_priv(0, address as u16, word);
     }
@@ -925,7 +1065,47 @@ fn load_program_into_user(vm: &mut SimulationVM, user_id: u64, program: &Assembl
         vm.make_user(user_id)
             .write_priv(0, CODE_START + offset as u16, word);
     }
+    for (&bank, words) in &program.banks {
+        let user = vm.make_user(user_id);
+        let index = usize::from(bank) - MEM_BLOCK_START;
+        user.mem_blocks.resize_with(index + 1, MemoryBlock::default);
+        user.proc.bank1_select = bank;
+        for (offset, &word) in words.iter().enumerate() {
+            user.write_priv(0, MEM_PRIV_NVT_END + offset as u16, word);
+        }
+    }
+    vm.make_user(user_id).proc.bank1_select = 0;
     vm.user_restart(user_id);
+    Ok(())
+}
+
+fn private_code_end(
+    program: &AssembledProgram,
+    source: &str,
+    regions: &[Option<CodeRegion>],
+) -> u16 {
+    // The pinned assembler emits one 17-word private trampoline per banked target label.
+    let trampoline_count = source_map::labelled_jumps(source, &program.source_map, regions)
+        .into_iter()
+        .filter(|jump| jump.switches_bank)
+        .map(|jump| jump.target_line)
+        .collect::<BTreeSet<_>>()
+        .len();
+    CODE_START + (program.code.len() - trampoline_count * 17) as u16
+}
+
+fn code_address(address: u16, bank: u16) -> CodeAddress {
+    let region = if (MEM_PRIV_NVT_END..meivm2::MEM_PRIV_NV_END).contains(&address) {
+        CodeRegion::Bank(bank)
+    } else {
+        CodeRegion::Private
+    };
+    CodeAddress { region, address }
+}
+
+fn current_instruction_location(vm: &SimulationVM) -> Option<CodeAddress> {
+    let proc = &vm.find_user(USER_ID)?.proc;
+    Some(code_address(proc.current_ins_addr, proc.current_ins_bank))
 }
 
 fn move_grabbed_ship(
@@ -1029,10 +1209,6 @@ fn limit_vector(x: f32, y: f32, max_length: f32) -> (f32, f32) {
     (x, y)
 }
 
-fn current_instruction_address(vm: &mut SimulationVM) -> Option<u16> {
-    vm.find_user(USER_ID).map(|user| user.proc.current_ins_addr)
-}
-
 fn sync_vm_breakpoints(vm: &mut SimulationVM, addresses: &BTreeSet<u16>) {
     let proc = &mut vm.make_user(USER_ID).proc;
     let existing = proc.breakpoints.clone();
@@ -1045,6 +1221,22 @@ fn sync_vm_breakpoints(vm: &mut SimulationVM, addresses: &BTreeSet<u16>) {
     for address in addresses {
         proc.set_breakpoint(*address);
     }
+}
+
+fn sync_vm_banked_breakpoints(vm: &mut SimulationVM, addresses: &BTreeSet<CodeAddress>) {
+    let private = addresses
+        .iter()
+        .filter_map(|address| (address.region == CodeRegion::Private).then_some(address.address))
+        .collect();
+    sync_vm_breakpoints(vm, &private);
+    let banked = addresses
+        .iter()
+        .filter_map(|address| match address.region {
+            CodeRegion::Bank(bank) => Some((bank, address.address)),
+            CodeRegion::Private => None,
+        })
+        .collect();
+    vm.make_user(USER_ID).proc.set_bank_breakpoints(banked);
 }
 
 fn vm_breakpoint_hit(vm: &mut SimulationVM) -> Option<u16> {

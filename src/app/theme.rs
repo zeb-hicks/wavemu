@@ -42,7 +42,27 @@ pub(crate) struct Palette {
     pub(super) danger_foreground: Hsla,
     pub(super) warning: Hsla,
     pub(super) warning_foreground: Hsla,
+    pub(super) jump_arrows: JumpArrowColors,
     pub(super) radius: Pixels,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct JumpArrowColors {
+    conditional: Hsla,
+    unconditional: Hsla,
+    bank_switch: Hsla,
+}
+
+impl JumpArrowColors {
+    pub(super) fn color(self, conditional: bool, switches_bank: bool) -> Hsla {
+        if switches_bank {
+            self.bank_switch
+        } else if conditional {
+            self.conditional
+        } else {
+            self.unconditional
+        }
+    }
 }
 
 impl Palette {
@@ -65,6 +85,11 @@ impl Palette {
             danger_foreground: theme.danger_foreground,
             warning: theme.warning,
             warning_foreground: theme.warning_foreground,
+            jump_arrows: JumpArrowColors {
+                conditional: rgb(0x60a5fa).into(),
+                unconditional: rgb(0xfdba74).into(),
+                bank_switch: rgb(0xfca5a5).into(),
+            },
             radius: theme.radius,
         }
     }
@@ -123,20 +148,27 @@ pub(crate) fn install(cx: &mut App) {
     });
 }
 
-pub(super) fn jump_conditional_color() -> Hsla {
-    rgb(0x60a5fa).into()
-}
-
-pub(super) fn jump_unconditional_color(cx: &App) -> Hsla {
-    Theme::global(cx).warning_foreground
-}
-
 #[cfg(test)]
 mod tests {
     use gpui_kit::base::input::HighlightStyleResolver;
 
-    use super::{SYNTAX_THEME_CONFIG, SYNTAX_THEME_NAME};
+    use super::{JumpArrowColors, SYNTAX_THEME_CONFIG, SYNTAX_THEME_NAME};
     use gpui_kit::component::{Theme, ThemeRegistry};
+    use gpui_kit::{Hsla, rgb};
+
+    #[test]
+    fn jump_arrow_colors_are_selected_independently() {
+        let colors = JumpArrowColors {
+            conditional: Hsla::from(rgb(0x112233)),
+            unconditional: Hsla::from(rgb(0x445566)),
+            bank_switch: Hsla::from(rgb(0x778899)),
+        };
+
+        assert_eq!(colors.color(true, false), colors.conditional);
+        assert_eq!(colors.color(false, false), colors.unconditional);
+        assert_eq!(colors.color(true, true), colors.bank_switch);
+        assert_eq!(colors.color(false, true), colors.bank_switch);
+    }
 
     #[test]
     fn wave2_styles_resolve_through_the_component_highlight_theme() {
