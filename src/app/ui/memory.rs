@@ -1,4 +1,4 @@
-use std::{fmt::Display, ops::Range, rc::Rc};
+use std::{ops::Range, rc::Rc};
 
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::tooltip::Tooltip;
@@ -13,7 +13,9 @@ use crate::app::{
     theme::{Palette, memory_link_color},
 };
 
-use super::components::{VectorGrouping, register_name, vector_register_with};
+use super::components::{
+    VectorGrouping, register_name, vector_register_cells, vector_register_with,
+};
 
 pub(super) fn render(
     app: &mut WaveApp,
@@ -193,7 +195,7 @@ fn words(
             address: word_address,
         };
         let value = memory::value(&app.vm, word_address, bank);
-        let name = memory::word_name(&app.vm, word_address);
+        let info = memory::word_info(&app.vm, word_address);
         let mapping = current
             .then(|| {
                 app.loaded_word_map
@@ -211,17 +213,20 @@ fn words(
                     + 1
             })
         });
-        (location, value, name, link, line)
+        (location, value, info, link, line)
     });
-    let names = std::array::from_fn(|i| words[i].2.clone());
+    let names = std::array::from_fn(|i| words[i].2.as_ref().map(|info| info.name.clone()));
     let lines = std::array::from_fn(|i| words[i].4);
-    let details = row_details(&names, &lines);
+    let details = cell_details(&names, &lines);
     let name = register_name(&format!("{address:04X}"), px(55.));
     let values = std::array::from_fn(|i| words[i].1);
+    let value_grouping = grouping(&app.vm, address);
+    let info_grouping = value_grouping
+        .split_on_difference(&std::array::from_fn(|i| (words[i].2.as_ref(), words[i].4)));
     let row = vector_register_with(
         Some(name),
         values,
-        grouping(&app.vm, address),
+        value_grouping,
         palette,
         |range, cell| {
             let (location, _, _, link, _) = &words[range.start];
@@ -262,27 +267,40 @@ fn words(
     )
     .w(px(220.))
     .min_w(px(220.))
+    .flex_shrink_0()
     .debug_selector(move || format!("memory-vector-{address:04x}"));
     let mut layout = div()
         .h(px(24.))
         .w_full()
         .min_w(px(220.))
-        .grid()
-        .grid_cols_max_content(2)
+        .flex()
         .gap_2()
         .child(row);
-    if let Some(details) = details {
-        let tooltip = details.clone();
+    if details.iter().any(Option::is_some) {
         layout = layout.child(
-            div()
-                .id(("memory-info", usize::from(address)))
-                .debug_selector(move || format!("memory-info-{address:04x}"))
-                .min_w_0()
-                .text_size(px(11.))
-                .text_color(palette.muted_foreground)
-                .truncate()
-                .child(details)
-                .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx)),
+            vector_register_cells(None::<Div>, info_grouping, palette, |range, cell| {
+                let index = range.start;
+                let word_address = address + index as u16;
+                let detail = details[index].clone();
+                cell.id(("memory-info-cell", usize::from(word_address)))
+                    .debug_selector(move || format!("memory-info-cell-{word_address:04x}"))
+                    .min_w_0()
+                    .text_color(palette.muted_foreground)
+                    .when_some(detail, |cell, detail| {
+                        let tooltip = cell_tooltip(words[index].2.as_ref(), lines[index]);
+                        cell.child(div().min_w_0().truncate().child(detail))
+                            .when_some(tooltip, |cell, tooltip| {
+                                cell.tooltip(move |window, cx| {
+                                    Tooltip::new(tooltip.clone())
+                                        .max_w(px(360.))
+                                        .build(window, cx)
+                                })
+                            })
+                    })
+            })
+            .debug_selector(move || format!("memory-info-{address:04x}"))
+            .w(px(320.))
+            .flex_shrink_0(),
         );
     }
     layout
@@ -305,55 +323,33 @@ fn cell_is_selected(
         .any(|location| selected.contains(&location))
 }
 
-fn row_details(names: &[Option<String>; 4], lines: &[Option<usize>; 4]) -> Option<String> {
-    let register = names[0].as_deref().and_then(|name| name.strip_suffix(".X"));
-    let register = register.filter(|prefix| {
-        ["X", "Y", "Z", "W"]
-            .iter()
-            .enumerate()
-            .all(|(i, lane)| names[i].as_deref() == Some(format!("{prefix}.{lane}").as_str()))
-    });
-    let name = register.map(str::to_owned).or_else(|| lane_labels(names));
-    let line_names = lines.map(|line| line.map(|line| format!("L{line}")));
-    match (name, lane_labels(&line_names)) {
-        (Some(name), Some(lines)) => Some(format!("{name}  {lines}")),
-        (Some(name), None) => Some(name),
-        (None, Some(lines)) => Some(lines),
+fn cell_details(names: &[Option<String>; 4], lines: &[Option<usize>; 4]) -> [Option<String>; 4] {
+    std::array::from_fn(|index| match (&names[index], lines[index]) {
+        (Some(name), Some(line)) => Some(format!("{name} L{line}")),
+        (Some(name), None) => Some(name.clone()),
+        (None, Some(line)) => Some(format!("L{line}")),
         (None, None) => None,
-    }
+    })
 }
 
-fn lane_labels<T: PartialEq + Display>(values: &[Option<T>; 4]) -> Option<String> {
-    let lanes = ['X', 'Y', 'Z', 'W'];
-    let mut labels = Vec::new();
-    for (index, value) in values.iter().enumerate() {
-        let Some(value) = value else { continue };
-        if values[..index]
-            .iter()
-            .any(|previous| previous.as_ref() == Some(value))
-        {
-            continue;
-        }
-        let matching: String = values
-            .iter()
-            .enumerate()
-            .filter_map(|(i, other)| (other.as_ref() == Some(value)).then_some(lanes[i]))
-            .collect();
-        labels.push(if matching.len() == 4 {
-            value.to_string()
-        } else {
-            format!("{matching}:{value}")
-        });
+fn cell_tooltip(info: Option<&memory::WordInfo>, line: Option<usize>) -> Option<String> {
+    match (info, line) {
+        (Some(info), Some(line)) => Some(format!(
+            "{}: {} Source line {line}.",
+            info.name, info.description
+        )),
+        (Some(info), None) => Some(format!("{}: {}", info.name, info.description)),
+        (None, Some(line)) => Some(format!("Source line {line}.")),
+        (None, None) => None,
     }
-    (!labels.is_empty()).then(|| labels.join(" "))
 }
 
 #[cfg(test)]
 mod tests {
     use meivm2::SimulationVM;
 
-    use super::{VectorGrouping, cell_is_selected, grouping, row_details};
-    use crate::app::{CodeAddress, CodeRegion, USER_ID};
+    use super::{VectorGrouping, cell_details, cell_is_selected, cell_tooltip, grouping};
+    use crate::app::{CodeAddress, CodeRegion, USER_ID, memory};
 
     #[test]
     fn joined_cell_is_selected_for_any_constituent() {
@@ -395,18 +391,45 @@ mod tests {
     }
 
     #[test]
-    fn row_details_describe_registers_and_linked_source_lines() {
+    fn cell_details_describe_each_word_and_its_source_line() {
         let names = ["C0.X", "C0.Y", "C0.Z", "C0.W"].map(|name| Some(name.to_owned()));
-        assert_eq!(row_details(&names, &[None; 4]).as_deref(), Some("C0"));
+        assert_eq!(cell_details(&names, &[None; 4]), names);
         let names = [Some("CSTA".to_owned()), Some("CID".to_owned()), None, None];
         assert_eq!(
-            row_details(&names, &[Some(4), Some(4), None, Some(5)]).as_deref(),
-            Some("X:CSTA Y:CID  XY:L4 W:L5")
+            cell_details(&names, &[Some(4), Some(4), None, Some(5)]),
+            [Some("CSTA L4"), Some("CID L4"), None, Some("L5")].map(|s| s.map(str::to_owned))
         );
-        assert_eq!(row_details(&[None, None, None, None], &[None; 4]), None);
         assert_eq!(
-            row_details(&[None, None, None, None], &[Some(42); 4]).as_deref(),
-            Some("L42")
+            cell_details(&[None, None, None, None], &[None; 4]),
+            [None, None, None, None]
+        );
+    }
+
+    #[test]
+    fn tooltips_describe_registers_and_preserve_source_lines() {
+        let mut vm = SimulationVM::new();
+        vm.make_user(USER_ID);
+        let pc = memory::word_info(&vm, 0x3c).unwrap();
+        assert_eq!(
+            cell_tooltip(Some(&pc), Some(42)).as_deref(),
+            Some("RI.X: Program counter; points to the next instruction. Source line 42.")
+        );
+        assert_eq!(
+            cell_tooltip(None, Some(42)).as_deref(),
+            Some("Source line 42.")
+        );
+        assert_eq!(cell_tooltip(None, None), None);
+        vm.find_user_mut(USER_ID).unwrap().proc.mod_selects[0] = 0x4040;
+        let radar = memory::word_info(&vm, 0x328).unwrap();
+        assert_eq!(
+            cell_tooltip(Some(&radar), None).as_deref(),
+            Some("RSDT: Radar signature distance in pixels.")
+        );
+        vm.find_user_mut(USER_ID).unwrap().proc.mod_selects[0] = 0x4050;
+        let nav = memory::word_info(&vm, 0x328).unwrap();
+        assert_eq!(
+            cell_tooltip(Some(&nav), None).as_deref(),
+            Some("NTSx: NAV target absolute screen X position in pixels.")
         );
     }
 }

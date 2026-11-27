@@ -75,6 +75,26 @@ impl VectorGrouping {
             Self::Quad => &[(0, 4)],
         }
     }
+
+    pub(in crate::app::ui) fn split_on_difference<T: PartialEq>(self, values: &[T; 4]) -> Self {
+        let joined = std::array::from_fn::<_, 3, _>(|index| {
+            values[index] == values[index + 1]
+                && self
+                    .ranges()
+                    .iter()
+                    .any(|&(start, end)| start <= index && index + 1 < end)
+        });
+        match joined {
+            [false, false, false] => Self::Words,
+            [true, false, false] => Self::PairFirst,
+            [false, true, false] => Self::PairMiddle,
+            [false, false, true] => Self::PairLast,
+            [true, false, true] => Self::Pairs,
+            [true, true, false] => Self::TripleFirst,
+            [false, true, true] => Self::TripleLast,
+            [true, true, true] => Self::Quad,
+        }
+    }
 }
 
 pub(in crate::app::ui) fn vector_register(
@@ -105,6 +125,26 @@ where
     F: FnMut(Range<usize>, Div) -> E,
     E: IntoElement,
 {
+    vector_register_cells(name, grouping, palette, |range, cell| {
+        let cell = cell.children(
+            cell_words(&values, range.clone(), palette)
+                .map(|(text, color)| div().text_color(color).child(text)),
+        );
+        customize_cell(range, cell)
+    })
+}
+
+pub(in crate::app::ui) fn vector_register_cells<N, F, E>(
+    name: Option<N>,
+    grouping: VectorGrouping,
+    palette: &Palette,
+    mut customize_cell: F,
+) -> Div
+where
+    N: IntoElement,
+    F: FnMut(Range<usize>, Div) -> E,
+    E: IntoElement,
+{
     register_frame(palette)
         .children(name)
         .child(
@@ -122,11 +162,7 @@ where
                         .py_1()
                         .bg(palette.background)
                         .border_l_1()
-                        .border_color(palette.border)
-                        .children(
-                            cell_words(&values, start..end, palette)
-                                .map(|(text, color)| div().text_color(color).child(text)),
-                        );
+                        .border_color(palette.border);
                     customize_cell(start..end, cell)
                 })),
         )
@@ -294,5 +330,25 @@ mod tests {
             assert_eq!(ranges.last().unwrap().1, 4);
             assert!(ranges.windows(2).all(|pair| pair[0].1 == pair[1].0));
         }
+    }
+
+    #[test]
+    fn grouping_splits_differing_values_without_joining_across_boundaries() {
+        use VectorGrouping::*;
+        assert_eq!(
+            TripleLast.split_on_difference(&["a", "b", "b", "b"]),
+            TripleLast
+        );
+        assert_eq!(
+            TripleLast.split_on_difference(&["a", "b", "c", "c"]),
+            PairLast
+        );
+        assert_eq!(
+            TripleLast.split_on_difference(&["a", "b", "b", "c"]),
+            PairMiddle
+        );
+        assert_eq!(TripleLast.split_on_difference(&["a", "b", "c", "d"]), Words);
+        assert_eq!(Words.split_on_difference(&["a"; 4]), Words);
+        assert_eq!(Pairs.split_on_difference(&["a"; 4]), Pairs);
     }
 }

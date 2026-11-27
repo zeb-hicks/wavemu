@@ -107,73 +107,151 @@ pub(super) fn value(vm: &SimulationVM, address: u16, bank: u16) -> Option<u16> {
     }
 }
 
-pub(super) fn word_name(vm: &SimulationVM, address: u16) -> Option<String> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct WordInfo {
+    pub(super) name: String,
+    pub(super) description: &'static str,
+}
+
+pub(super) fn word_info(vm: &SimulationVM, address: u16) -> Option<WordInfo> {
     if address < 0x40 {
         let index = address / 4;
-        let register = match index {
-            0..=7 => format!("C{index}"),
-            8..=14 => format!("R{}", index - 8),
-            _ => "RI".to_owned(),
+        let (register, description) = match index {
+            0..=7 => (
+                format!("C{index}"),
+                "Constant register; loaded from the constant register store.",
+            ),
+            8..=14 => (
+                format!("R{}", index - 8),
+                "General-purpose read/write register.",
+            ),
+            _ if address % 4 == 0 => (
+                "RI".to_owned(),
+                "Program counter; points to the next instruction.",
+            ),
+            _ => (
+                "RI".to_owned(),
+                "Instruction register; this component is available for general use.",
+            ),
         };
-        return Some(format!(
-            "{register}.{}",
-            ["X", "Y", "Z", "W"][usize::from(address % 4)]
-        ));
+        return Some(WordInfo {
+            name: format!(
+                "{register}.{}",
+                ["X", "Y", "Z", "W"][usize::from(address % 4)]
+            ),
+            description,
+        });
     }
     let (module, word) = module_word(vm, address)?;
-    let name = match (module, word) {
-        (1 | 2, 0) => "CSTA",
-        (1 | 2, 1 | 0x18) => "CID",
-        (1 | 2, 2) => "CPRT",
-        (1 | 2, 4) => "CCRL",
-        (1 | 2, 5..=7) => "CUID",
-        (1 | 2, 8..=11) => "CER",
-        (1 | 2, 12..=15) => "CRI",
-        (1 | 2, 0x11 | 0x12) => "CBK",
-        (1 | 2, 0x19..=0x1f) => return Some(format!("CMS{}", word - 0x18)),
-        (0x4000 | 0x4040 | 0x4050, 0) => "MSTS",
-        (0x4000 | 0x4040 | 0x4050, 1) => "MMID",
-        (0x4000, 4) => "RRVx",
-        (0x4000, 5) => "RRVy",
-        (0x4000, 6) => "RRVz",
-        (0x4000, 8) => "CRVx",
-        (0x4000, 9) => "CRVy",
-        (0x4000, 12) => "RH",
-        (0x4000, 0x10) => "CAH",
-        (0x4000, 0x14) => "EEN",
-        (0x4000, 0x1c) => "SHCC",
-        (0x4000, 0x1d) => "SHCM",
-        (0x4040, 7) => "RNSR",
-        (0x4040, 4) => "RSSH",
-        (0x4040, 6) => "RHLS",
-        (0x4040, 8..=31) if word % 4 == 0 => "RSDT",
-        (0x4040, 8..=31) => "RSID",
-        (0x4050, 4) => "NASx",
-        (0x4050, 5) => "NASy",
-        (0x4050, 8) => "NTSx",
-        (0x4050, 9) => "NTSy",
-        (0x4050, 10) => "NTSz",
-        (0x4050, 11) => "NTSw",
-        (0x4050, 12) => "NTGT",
-        (0x4050, 13..=15) => "NTGI",
-        (0x4050, 0x10) => "NRDx",
-        (0x4050, 0x11) => "NRDy",
-        (0x4050, 0x14) => "NRVx",
-        (0x4050, 0x15) => "NRVy",
-        (0x4050, 0x18) => "NAHT",
-        (0x4050, 0x1a) => "NAHF",
-        (0x4050, 0x1c) => "NRHT",
-        (0x4050, 0x1e) => "NRHF",
+    let (name, description) = match (module, word) {
+        (1 | 2, 0) => (
+            "CSTA",
+            "Core status; bit 0 indicates running and can start the core.",
+        ),
+        (1 | 2, 1 | 0x18) => ("CID", "Core ID and control-area module ID."),
+        (1 | 2, 2) => (
+            "CPRT",
+            "Core protection settings for memory access and exceptions.",
+        ),
+        (1 | 2, 4) => (
+            "CCRL",
+            "Constant register reload; writing copies the store into the core's C registers.",
+        ),
+        (1 | 2, 5..=7) => ("CUID", "Core user ID; a three-word value."),
+        (1 | 2, 8..=11) => (
+            "CER",
+            "Core exception register; supplies the instruction register on an exception.",
+        ),
+        (1 | 2, 12..=15) => (
+            "CRI",
+            "Core instruction register save; receives RI on an exception.",
+        ),
+        (1 | 2, 0x11 | 0x12) => (
+            "CBK",
+            "Core bank select; selects the bank mapped into banked RAM.",
+        ),
+        (1 | 2, 0x19..=0x1f) => {
+            return Some(WordInfo {
+                name: format!("CMS{}", word - 0x18),
+                description: "Core module selection; selects the module ID mapped into this slot.",
+            });
+        }
+        (0x4000 | 0x4040 | 0x4050, 0) => ("MSTS", "Module status."),
+        (0x4000 | 0x4040 | 0x4050, 1) => ("MMID", "Module ID."),
+        (0x4000, 4) => (
+            "RRVx",
+            "Requested relative X velocity; signed 8.8 fixed point.",
+        ),
+        (0x4000, 5) => (
+            "RRVy",
+            "Requested relative Y velocity; signed 8.8 fixed point.",
+        ),
+        (0x4000, 6) => ("RRVz", "Flight control scratch memory."),
+        (0x4000, 8) => (
+            "CRVx",
+            "Current relative X velocity; signed 8.8 fixed point.",
+        ),
+        (0x4000, 9) => (
+            "CRVy",
+            "Current relative Y velocity; signed 8.8 fixed point.",
+        ),
+        (0x4000, 12) => (
+            "RH",
+            "Requested heading; absolute or relative according to engine mode.",
+        ),
+        (0x4000, 0x10) => ("CAH", "Current absolute heading."),
+        (0x4000, 0x14) => ("EEN", "Engine enable and heading mode flags."),
+        (0x4000, 0x1c) => ("SHCC", "Ship colour."),
+        (0x4000, 0x1d) => (
+            "SHCM",
+            "Ship colour mix; controls blending with the background.",
+        ),
+        (0x4040, 7) => ("RNSR", "Radar number of signatures returned."),
+        (0x4040, 4) => (
+            "RSSH",
+            "Radar scan heading; 0xFFFF enables automatic scanning.",
+        ),
+        (0x4040, 6) => ("RHLS", "Radar heading of the last scan."),
+        (0x4040, 8..=31) if word % 4 == 0 => ("RSDT", "Radar signature distance in pixels."),
+        (0x4040, 8..=31) => (
+            "RSID",
+            "Radar signature ID; a three-word value usable as a NAV target.",
+        ),
+        (0x4050, 4) => ("NASx", "NAV current absolute screen X position in pixels."),
+        (0x4050, 5) => ("NASy", "NAV current absolute screen Y position in pixels."),
+        (0x4050, 8) => ("NTSx", "NAV target absolute screen X position in pixels."),
+        (0x4050, 9) => ("NTSy", "NAV target absolute screen Y position in pixels."),
+        (0x4050, 10) => ("NTSz", "NAV scratch memory."),
+        (0x4050, 11) => ("NTSw", "NAV scratch memory."),
+        (0x4050, 12) => (
+            "NTGT",
+            "NAV target selector: fixed point, beacon, nearest signature, or signature.",
+        ),
+        (0x4050, 13..=15) => ("NTGI", "NAV target ID; a three-word signature ID."),
+        (0x4050, 0x10) => ("NRDx", "NAV target relative X distance."),
+        (0x4050, 0x11) => ("NRDy", "NAV target relative Y distance."),
+        (0x4050, 0x14) => ("NRVx", "NAV target relative X velocity."),
+        (0x4050, 0x15) => ("NRVy", "NAV target relative Y velocity."),
+        (0x4050, 0x18) => ("NAHT", "NAV absolute heading towards the target."),
+        (0x4050, 0x1a) => ("NAHF", "NAV absolute heading away from the target."),
+        (0x4050, 0x1c) => ("NRHT", "NAV relative heading towards the target."),
+        (0x4050, 0x1e) => ("NRHF", "NAV relative heading away from the target."),
         (0x1001 | 0x1002, _) => {
-            return Some(format!(
-                "CS{}.{}",
-                word / 4,
-                ["X", "Y", "Z", "W"][usize::from(word % 4)]
-            ));
+            return Some(WordInfo {
+                name: format!(
+                    "CS{}.{}",
+                    word / 4,
+                    ["X", "Y", "Z", "W"][usize::from(word % 4)]
+                ),
+                description: "Constant register store; supplies C register values on reload.",
+            });
         }
         _ => return None,
     };
-    Some(name.to_owned())
+    Some(WordInfo {
+        name: name.to_owned(),
+        description,
+    })
 }
 
 pub(super) fn module_word(vm: &SimulationVM, address: u16) -> Option<(u16, u16)> {

@@ -654,7 +654,10 @@ fn memory_inspection_is_read_only_and_respects_banks_and_module_mapping() {
     assert_eq!(memory::value(&vm, 0x100, 0x11), Some(0));
     assert_eq!(memory::value(&vm, 0x100, 0), None);
     assert_eq!(memory::value(&vm, 0x324, 0), Some(0x1234));
-    assert_eq!(memory::word_name(&vm, 0x324).as_deref(), Some("RRVx"));
+    assert_eq!(
+        memory::word_info(&vm, 0x324).map(|info| info.name),
+        Some("RRVx".into())
+    );
     assert_eq!(memory::value(&vm, 0x400, 0), None);
     assert_eq!(memory::value(&vm, 0x1000, 0), Some(0));
     assert_eq!(memory::value(&vm, 0x3000, 0), None);
@@ -664,7 +667,10 @@ fn memory_inspection_is_read_only_and_respects_banks_and_module_mapping() {
     assert_eq!(user.ship.flight.req_vel_x, 0x1234);
 
     vm.find_user_mut(USER_ID).unwrap().proc.mod_selects[0] = 0x4050;
-    assert_eq!(memory::word_name(&vm, 0x324).as_deref(), Some("NASx"));
+    assert_eq!(
+        memory::word_info(&vm, 0x324).map(|info| info.name),
+        Some("NASx".into())
+    );
     assert_eq!(memory::value(&vm, 0x324, 0), Some(0));
 }
 
@@ -872,9 +878,30 @@ fn memory_navigation_reveals_loaded_words_and_rejects_stale_source(
             .expect("previous row details are visible");
         assert_eq!(vector.size.width, px(220.));
         assert_eq!(previous.size.width, px(220.));
+        assert_eq!(details.size.width, px(320.));
+        assert_eq!(previous_details.size.width, px(320.));
         assert_eq!(vector.origin.x, previous.origin.x);
         assert_eq!(details.origin.x, vector.right() + px(8.));
         assert_eq!(details.origin.x, previous_details.origin.x);
+    }
+    let details = cx.debug_bounds("memory-info-0040").unwrap();
+    for (offset, selector) in [
+        "memory-info-cell-0040",
+        "memory-info-cell-0041",
+        "memory-info-cell-0042",
+        "memory-info-cell-0043",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let cell = cx
+            .debug_bounds(selector)
+            .expect("each word has an information cell");
+        assert!((cell.size.width - (details.size.width - px(2.)) / 4.).abs() < px(1.));
+        assert!(
+            (cell.origin.x - (details.origin.x + px(1.) + cell.size.width * offset as f32)).abs()
+                < px(1.)
+        );
     }
     let bounds = cx
         .debug_bounds("memory-word-0040")
@@ -927,6 +954,29 @@ fn memory_navigation_reveals_loaded_words_and_rejects_stale_source(
             assert!(app.status.contains("Load a program"));
         });
     });
+}
+
+#[gpui_kit::test]
+fn memory_information_fits_at_the_minimum_window_size(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        install_theme(cx);
+    });
+    let (app, cx) = cx.add_window_view(WaveApp::new);
+    cx.simulate_resize(gpui_kit::size(
+        px(crate::MIN_WINDOW_WIDTH),
+        px(crate::MIN_WINDOW_HEIGHT),
+    ));
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.code_view = CodeView::Memory;
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    let viewport = cx.debug_bounds("memory-scroll-viewport").unwrap();
+    let details = cx.debug_bounds("memory-info-0000").unwrap();
+    assert!(details.right() <= viewport.right() - px(16.));
 }
 
 #[gpui_kit::test]
@@ -1015,17 +1065,10 @@ fn joined_memory_cell_uses_first_word_for_navigation(cx: &mut gpui_kit::TestAppC
     cx.update(|window, cx| {
         app.update(cx, |app, cx| {
             app.vm.find_user_mut(USER_ID).unwrap().proc.mod_selects[0] = 0x4050;
-            let first = CodeAddress {
-                region: CodeRegion::Private,
-                address: 0x32d,
-            };
             let last = CodeAddress {
                 region: CodeRegion::Private,
                 address: 0x32f,
             };
-            let mut mapped = source.clone();
-            mapped.location = first;
-            app.loaded_word_map.push(mapped);
             app.memory_view.reveal(vec![last], 0);
             app.code_view = CodeView::Memory;
             cx.notify();
@@ -1037,6 +1080,27 @@ fn joined_memory_cell_uses_first_word_for_navigation(cx: &mut gpui_kit::TestAppC
     assert!(cx.debug_bounds("memory-word-032e").is_none());
     assert!(cx.debug_bounds("memory-word-032f").is_none());
     assert!((joined.size.width / first.size.width - 3.).abs() < 0.1);
+    let first_info = cx.debug_bounds("memory-info-cell-032c").unwrap();
+    let joined_info = cx.debug_bounds("memory-info-cell-032d").unwrap();
+    assert!((joined_info.size.width / first_info.size.width - 3.).abs() < 0.1);
+    assert!(cx.debug_bounds("memory-info-cell-032e").is_none());
+    assert!(cx.debug_bounds("memory-info-cell-032f").is_none());
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            let mut mapped = source.clone();
+            mapped.location = CodeAddress {
+                region: CodeRegion::Private,
+                address: 0x32d,
+            };
+            app.loaded_word_map.push(mapped);
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    let mapped_info = cx.debug_bounds("memory-info-cell-032d").unwrap();
+    let other_info = cx.debug_bounds("memory-info-cell-032e").unwrap();
+    assert!((other_info.size.width / mapped_info.size.width - 2.).abs() < 0.1);
+    assert!(cx.debug_bounds("memory-info-cell-032f").is_none());
     assert!(cx.debug_bounds("memory-link-032d").is_some());
     cx.simulate_click(
         gpui_kit::point(joined.right() - px(3.), joined.center().y),

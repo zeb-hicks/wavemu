@@ -1,7 +1,10 @@
 mod app;
 
 use app::WaveApp;
-use gpui_kit::{App, WindowOptions, prelude::*};
+use gpui_kit::{App, WindowOptions, prelude::*, px, size};
+
+const MIN_WINDOW_WIDTH: f32 = 1100.;
+const MIN_WINDOW_HEIGHT: f32 = 800.;
 
 fn main() {
     gpui_kit::application().run(|cx: &mut App| {
@@ -9,6 +12,7 @@ fn main() {
         app::install_theme(cx);
         gpui_kit::open_window(
             WindowOptions {
+                window_min_size: Some(size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT))),
                 titlebar: Some(gpui_kit::TitlebarOptions {
                     title: Some("Wave2 Emulator".into()),
                     ..Default::default()
