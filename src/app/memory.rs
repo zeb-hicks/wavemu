@@ -9,7 +9,7 @@ pub(super) enum Row {
     Words(u16),
 }
 
-pub(super) const SECTIONS: [(&str, u32, u32); 8] = [
+pub(super) const SECTIONS: [(&str, u32, u32); 7] = [
     ("CPU registers", 0x0000, 0x0040),
     ("Private RAM", 0x0040, 0x0100),
     ("Banked RAM", 0x0100, 0x0300),
@@ -17,11 +17,10 @@ pub(super) const SECTIONS: [(&str, u32, u32); 8] = [
     ("Remote aperture (unimplemented)", 0x0400, 0x0800),
     ("Volatile private RAM (unimplemented)", 0x0800, 0x1000),
     ("Shared RAM", 0x1000, 0x3000),
-    ("Unmapped", 0x3000, 0x10000),
 ];
 
 pub(super) struct MemoryView {
-    pub(super) expanded: [bool; 8],
+    pub(super) expanded: [bool; SECTIONS.len()],
     pub(super) bank_override: Option<u16>,
     pub(super) selected: Vec<CodeAddress>,
     pub(super) scroll: UniformListScrollHandle,
@@ -30,7 +29,7 @@ pub(super) struct MemoryView {
 impl Default for MemoryView {
     fn default() -> Self {
         Self {
-            expanded: [true, true, true, false, false, false, false, false],
+            expanded: [true, true, true, false, false, false, false],
             bank_override: None,
             selected: Vec::new(),
             scroll: UniformListScrollHandle::new(),
@@ -121,18 +120,7 @@ pub(super) fn word_name(vm: &SimulationVM, address: u16) -> Option<String> {
             ["X", "Y", "Z", "W"][usize::from(address % 4)]
         ));
     }
-    if !(0x0300..0x0400).contains(&address) {
-        return None;
-    }
-    let user = vm.find_user(USER_ID)?;
-    let offset = address - 0x0300;
-    let slot = offset / 0x20;
-    let module = if slot == 0 {
-        1
-    } else {
-        user.proc.mod_selects[usize::from(slot - 1)]
-    };
-    let word = offset % 0x20;
+    let (module, word) = module_word(vm, address)?;
     let name = match (module, word) {
         (1 | 2, 0) => "CSTA",
         (1 | 2, 1 | 0x18) => "CID",
@@ -186,4 +174,19 @@ pub(super) fn word_name(vm: &SimulationVM, address: u16) -> Option<String> {
         _ => return None,
     };
     Some(name.to_owned())
+}
+
+pub(super) fn module_word(vm: &SimulationVM, address: u16) -> Option<(u16, u16)> {
+    if !(0x0300..0x0400).contains(&address) {
+        return None;
+    }
+    let user = vm.find_user(USER_ID)?;
+    let offset = address - 0x0300;
+    let slot = offset / 0x20;
+    let module = if slot == 0 {
+        1
+    } else {
+        user.proc.mod_selects[usize::from(slot - 1)]
+    };
+    Some((module, offset % 0x20))
 }

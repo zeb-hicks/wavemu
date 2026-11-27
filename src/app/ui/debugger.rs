@@ -6,7 +6,7 @@ use meivm2::{RadModule, SimulationVM, VMAccessPriv};
 
 use crate::app::{CODE_START, WaveApp, theme::Palette};
 
-use super::components::{label, panel, vector_register};
+use super::components::{VectorGrouping, label, panel, vector_register};
 use super::overlay::rgb565_overlay_color;
 
 const RADAR_DISPLAY_RANGE: f32 = 1200.;
@@ -70,19 +70,30 @@ fn register_elements(app: &mut WaveApp, palette: &Palette) -> Vec<Div> {
     let proc = &user.proc;
     let mut registers = Vec::with_capacity(16);
     registers.extend(proc.cval.iter().enumerate().map(|(index, reg)| {
-        vector_register(&format!("C{index}"), [reg.x, reg.y, reg.z, reg.w], palette)
+        vector_register(
+            Some(&format!("C{index}")),
+            [reg.x, reg.y, reg.z, reg.w],
+            VectorGrouping::Words,
+            palette,
+        )
     }));
     registers.extend(proc.reg.iter().enumerate().map(|(index, reg)| {
-        vector_register(&format!("R{index}"), [reg.x, reg.y, reg.z, reg.w], palette)
+        vector_register(
+            Some(&format!("R{index}")),
+            [reg.x, reg.y, reg.z, reg.w],
+            VectorGrouping::Words,
+            palette,
+        )
     }));
     registers.push(vector_register(
-        "RI",
+        Some("RI"),
         [
             proc.ins_ptr.x,
             proc.ins_ptr.y,
             proc.ins_ptr.z,
             proc.ins_ptr.w,
         ],
+        VectorGrouping::Words,
         palette,
     ));
     registers

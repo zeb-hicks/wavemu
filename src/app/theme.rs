@@ -88,9 +88,9 @@ impl Palette {
             warning: theme.warning,
             warning_foreground: theme.warning_foreground,
             jump_arrows: JumpArrowColors {
-                conditional: rgb(0x60a5fa).into(),
-                unconditional: rgb(0xfdba74).into(),
-                bank_switch: rgb(0xfca5a5).into(),
+                conditional: rgb(0xfdb157).into(),
+                unconditional: rgb(0x60a5fa).into(),
+                bank_switch: rgb(0xf44e4e).into(),
             },
             radius: theme.radius,
         }

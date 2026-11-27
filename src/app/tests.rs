@@ -691,7 +691,23 @@ fn memory_view_reveals_locations_without_changing_the_active_bank() {
         0x11,
     );
     assert_eq!(view.bank_override, None);
-    assert_eq!(memory::section_for(0xffff), Some(7));
+}
+
+#[test]
+fn memory_view_ends_at_the_vm_memory_limit() {
+    let mut view = memory::MemoryView::default();
+    view.expanded.fill(true);
+    let rows = view.rows();
+    assert_eq!(memory::section_for(0x2fff), Some(6));
+    assert_eq!(memory::section_for(0x3000), None);
+    assert_eq!(memory::section_for(0xffff), None);
+    assert_eq!(rows.last(), Some(&memory::Row::Words(0x2ffc)));
+    assert_eq!(
+        rows.iter()
+            .filter(|row| matches!(row, memory::Row::Header(_)))
+            .count(),
+        7
+    );
 }
 
 #[test]
@@ -910,6 +926,129 @@ fn memory_navigation_reveals_loaded_words_and_rejects_stale_source(
             assert!(app.code_view == CodeView::Memory);
             assert!(app.status.contains("Load a program"));
         });
+    });
+}
+
+#[gpui_kit::test]
+fn memory_scrollbar_and_wheel_control_the_virtual_list(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        install_theme(cx);
+    });
+    let (app, cx) = cx.add_window_view(WaveApp::new);
+    cx.simulate_resize(gpui_kit::size(px(1000.), px(900.)));
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.code_view = CodeView::Memory;
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    let viewport = cx.debug_bounds("memory-scroll-viewport").unwrap();
+    assert!(viewport.size.height < px(900.));
+    let max_offset = app.read_with(cx, |app, _| {
+        app.memory_view.scroll.0.borrow().base_handle.max_offset().y
+    });
+    assert!(max_offset > px(0.));
+    cx.simulate_event(gpui_kit::ScrollEvent {
+        position: viewport.center(),
+        delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-120.))),
+        ..Default::default()
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let after_wheel = app.read_with(cx, |app, _| {
+        app.memory_view.scroll.0.borrow().base_handle.offset().y
+    });
+    assert!(after_wheel < px(0.));
+    let track = gpui_kit::point(viewport.right() - px(8.), viewport.bottom() - px(10.));
+    cx.simulate_click(track, gpui_kit::Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let after_track = app.read_with(cx, |app, _| {
+        app.memory_view.scroll.0.borrow().base_handle.offset().y
+    });
+    assert!(after_track < after_wheel);
+    cx.simulate_mouse_move(track, None, gpui_kit::Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    cx.simulate_event(gpui_kit::MouseDownEvent {
+        position: track,
+        button: gpui_kit::MouseButton::Left,
+        click_count: 1,
+        ..Default::default()
+    });
+    let dragged = gpui_kit::point(track.x, viewport.center().y);
+    cx.simulate_event(gpui_kit::MouseMoveEvent {
+        position: dragged,
+        pressed_button: Some(gpui_kit::MouseButton::Left),
+        ..Default::default()
+    });
+    cx.simulate_event(gpui_kit::MouseUpEvent {
+        position: dragged,
+        button: gpui_kit::MouseButton::Left,
+        ..Default::default()
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let after_drag = app.read_with(cx, |app, _| {
+        app.memory_view.scroll.0.borrow().base_handle.offset().y
+    });
+    assert!(
+        after_drag > after_track,
+        "track offset {after_track:?}, drag offset {after_drag:?}, max {max_offset:?}, viewport {viewport:?}, base {:?}",
+        app.read_with(cx, |app, _| app
+            .memory_view
+            .scroll
+            .0
+            .borrow()
+            .base_handle
+            .bounds())
+    );
+}
+
+#[gpui_kit::test]
+fn joined_memory_cell_uses_first_word_for_navigation(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        install_theme(cx);
+    });
+    let (app, cx) = cx.add_window_view(WaveApp::new);
+    cx.simulate_resize(gpui_kit::size(px(1000.), px(900.)));
+    let source = app.read_with(cx, |app, _| app.loaded_word_map[0].clone());
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.vm.find_user_mut(USER_ID).unwrap().proc.mod_selects[0] = 0x4050;
+            let first = CodeAddress {
+                region: CodeRegion::Private,
+                address: 0x32d,
+            };
+            let last = CodeAddress {
+                region: CodeRegion::Private,
+                address: 0x32f,
+            };
+            let mut mapped = source.clone();
+            mapped.location = first;
+            app.loaded_word_map.push(mapped);
+            app.memory_view.reveal(vec![last], 0);
+            app.code_view = CodeView::Memory;
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    let first = cx.debug_bounds("memory-word-032c").expect("first cell");
+    let joined = cx.debug_bounds("memory-word-032d").expect("joined cell");
+    assert!(cx.debug_bounds("memory-word-032e").is_none());
+    assert!(cx.debug_bounds("memory-word-032f").is_none());
+    assert!((joined.size.width / first.size.width - 3.).abs() < 0.1);
+    assert!(cx.debug_bounds("memory-link-032d").is_some());
+    cx.simulate_click(
+        gpui_kit::point(joined.right() - px(3.), joined.center().y),
+        gpui_kit::Modifiers {
+            control: true,
+            ..Default::default()
+        },
+    );
+    app.read_with(cx, |app, cx| {
+        assert!(app.code_view == CodeView::Code);
+        assert_eq!(app.editor.read(cx).selected_range(), source.source);
+        assert!(app.status.contains("0x032D"));
     });
 }
 

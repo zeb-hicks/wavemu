@@ -1,10 +1,11 @@
 use std::{fmt::Display, ops::Range, rc::Rc};
 
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{
     Context, Div, IntoElement, MouseButton, MouseDownEvent, div, prelude::*, px, uniform_list,
 };
-use meivm2::{MEM_BLOCK_END, MEM_BLOCK_START};
+use meivm2::{MEM_BLOCK_END, MEM_BLOCK_START, SimulationVM};
 
 use crate::app::{
     CodeAddress, CodeRegion, USER_ID, WaveApp,
@@ -12,7 +13,7 @@ use crate::app::{
     theme::{Palette, memory_link_color},
 };
 
-use super::components::{register_name, vector_register_with};
+use super::components::{VectorGrouping, register_name, vector_register_with};
 
 pub(super) fn render(
     app: &mut WaveApp,
@@ -26,7 +27,7 @@ pub(super) fn render(
         .loaded_source
         .as_ref()
         .is_some_and(|source| app.editor.read(cx).text().to_string() == *source);
-    uniform_list(
+    let list = uniform_list(
         "memory-list",
         count,
         cx.processor(move |app, range: Range<usize>, _, cx| {
@@ -40,7 +41,18 @@ pub(super) fn render(
     )
     .track_scroll(&app.memory_view.scroll)
     .h_full()
-    .w_full()
+    .w_full();
+
+    // The virtual list owns its scroll handle, which source navigation also uses.
+    div().size_full().overflow_scrollbar().child(
+        div()
+            .relative()
+            .size_full()
+            .min_w(px(220.))
+            .debug_selector(|| "memory-scroll-viewport".into())
+            .child(list)
+            .vertical_scrollbar(&app.memory_view.scroll),
+    )
 }
 
 fn header(app: &WaveApp, section: usize, palette: &Palette, cx: &mut Context<WaveApp>) -> Div {
@@ -206,38 +218,48 @@ fn words(
     let details = row_details(&names, &lines);
     let name = register_name(&format!("{address:04X}"), px(55.));
     let values = std::array::from_fn(|i| words[i].1);
-    let row = vector_register_with(name, values, palette, |index, cell| {
-        let (location, _, _, link, _) = &words[index];
-        let location = *location;
-        let word_address = location.address;
-        let selected = app.memory_view.selected.contains(&location);
-        cell.id(("memory-word", usize::from(word_address)))
-            .debug_selector(move || format!("memory-word-{word_address:04x}"))
-            .relative()
-            .when(selected, |cell| {
-                cell.border_1().border_color(palette.accent_foreground)
-            })
-            .when_some(*link, |cell, dimmed| {
-                cell.child(
-                    div()
-                        .debug_selector(move || format!("memory-link-{word_address:04x}"))
-                        .absolute()
-                        .bottom_0()
-                        .left_0()
-                        .right_0()
-                        .h(px(2.))
-                        .bg(memory_link_color(palette.accent, dimmed)),
+    let row = vector_register_with(
+        Some(name),
+        values,
+        grouping(&app.vm, address),
+        palette,
+        |range, cell| {
+            let (location, _, _, link, _) = &words[range.start];
+            let location = *location;
+            let word_address = location.address;
+            let selected = cell_is_selected(
+                &app.memory_view.selected,
+                words[range].iter().map(|word| word.0),
+            );
+            cell.id(("memory-word", usize::from(word_address)))
+                .debug_selector(move || format!("memory-word-{word_address:04x}"))
+                .relative()
+                .when(selected, |cell| {
+                    cell.border_1().border_color(palette.accent_foreground)
+                })
+                .when_some(*link, |cell, dimmed| {
+                    cell.child(
+                        div()
+                            .debug_selector(move || format!("memory-link-{word_address:04x}"))
+                            .absolute()
+                            .bottom_0()
+                            .left_0()
+                            .right_0()
+                            .h(px(2.))
+                            .bg(memory_link_color(palette.accent, dimmed)),
+                    )
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        if event.modifiers.control && !event.modifiers.alt && !event.modifiers.shift
+                        {
+                            this.navigate_from_memory(location, window, cx);
+                        }
+                    }),
                 )
-            })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    if event.modifiers.control && !event.modifiers.alt && !event.modifiers.shift {
-                        this.navigate_from_memory(location, window, cx);
-                    }
-                }),
-            )
-    })
+        },
+    )
     .w(px(220.))
     .min_w(px(220.))
     .debug_selector(move || format!("memory-vector-{address:04x}"));
@@ -264,6 +286,23 @@ fn words(
         );
     }
     layout
+}
+
+fn grouping(vm: &SimulationVM, address: u16) -> VectorGrouping {
+    match memory::module_word(vm, address) {
+        Some((1 | 2, 4)) | Some((0x4050, 12)) => VectorGrouping::TripleLast,
+        Some((0x4040, word @ 8..=28)) if word % 4 == 0 => VectorGrouping::TripleLast,
+        _ => VectorGrouping::Words,
+    }
+}
+
+fn cell_is_selected(
+    selected: &[CodeAddress],
+    locations: impl Iterator<Item = CodeAddress>,
+) -> bool {
+    locations
+        .into_iter()
+        .any(|location| selected.contains(&location))
 }
 
 fn row_details(names: &[Option<String>; 4], lines: &[Option<usize>; 4]) -> Option<String> {
@@ -311,7 +350,49 @@ fn lane_labels<T: PartialEq + Display>(values: &[Option<T>; 4]) -> Option<String
 
 #[cfg(test)]
 mod tests {
-    use super::row_details;
+    use meivm2::SimulationVM;
+
+    use super::{VectorGrouping, cell_is_selected, grouping, row_details};
+    use crate::app::{CodeAddress, CodeRegion, USER_ID};
+
+    #[test]
+    fn joined_cell_is_selected_for_any_constituent() {
+        let locations = [0x32d, 0x32e, 0x32f].map(|address| CodeAddress {
+            region: CodeRegion::Private,
+            address,
+        });
+        for location in locations {
+            assert!(cell_is_selected(&[location], locations.into_iter()));
+        }
+        assert!(!cell_is_selected(&[], locations.into_iter()));
+        assert!(!cell_is_selected(
+            &[CodeAddress {
+                region: CodeRegion::Bank(1),
+                address: 0x32e
+            }],
+            locations.into_iter()
+        ));
+    }
+
+    #[test]
+    fn groups_only_known_multiword_module_values() {
+        let mut vm = SimulationVM::new();
+        assert_eq!(grouping(&vm, 0x304), VectorGrouping::Words);
+        vm.make_user(USER_ID);
+        assert_eq!(grouping(&vm, 0x304), VectorGrouping::TripleLast);
+        assert_eq!(grouping(&vm, 0x308), VectorGrouping::Words);
+        vm.find_user_mut(USER_ID).unwrap().proc.mod_selects[0] = 0x4040;
+        for offset in (8..=28).step_by(4) {
+            assert_eq!(grouping(&vm, 0x320 + offset), VectorGrouping::TripleLast);
+        }
+        assert_eq!(grouping(&vm, 0x324), VectorGrouping::Words);
+        vm.find_user_mut(USER_ID).unwrap().proc.mod_selects[0] = 0x4050;
+        assert_eq!(grouping(&vm, 0x32c), VectorGrouping::TripleLast);
+        assert_eq!(grouping(&vm, 0x328), VectorGrouping::Words);
+        vm.find_user_mut(USER_ID).unwrap().proc.mod_selects[0] = 2;
+        assert_eq!(grouping(&vm, 0x324), VectorGrouping::TripleLast);
+        assert_eq!(grouping(&vm, 0x104), VectorGrouping::Words);
+    }
 
     #[test]
     fn row_details_describe_registers_and_linked_source_lines() {

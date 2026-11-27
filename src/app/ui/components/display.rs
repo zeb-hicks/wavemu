@@ -1,4 +1,6 @@
-use gpui_kit::{Div, Hsla, IntoElement, div, prelude::*, px, rgb};
+use std::ops::Range;
+
+use gpui_kit::{Div, Hsla, IntoElement, div, prelude::*, px, relative, rgb};
 
 use crate::app::theme::Palette;
 
@@ -45,41 +47,106 @@ fn rgb565_color(value: u16) -> Hsla {
     rgb((red << 16) | (green << 8) | blue).into()
 }
 
-pub(in crate::app::ui) fn vector_register(name: &str, values: [u16; 4], palette: &Palette) -> Div {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)]
+/// Ordered partitions of the four source components.
+pub(in crate::app::ui) enum VectorGrouping {
+    #[default]
+    Words,
+    PairFirst,
+    PairMiddle,
+    PairLast,
+    Pairs,
+    TripleFirst,
+    TripleLast,
+    Quad,
+}
+
+impl VectorGrouping {
+    fn ranges(self) -> &'static [(usize, usize)] {
+        match self {
+            Self::Words => &[(0, 1), (1, 2), (2, 3), (3, 4)],
+            Self::PairFirst => &[(0, 2), (2, 3), (3, 4)],
+            Self::PairMiddle => &[(0, 1), (1, 3), (3, 4)],
+            Self::PairLast => &[(0, 1), (1, 2), (2, 4)],
+            Self::Pairs => &[(0, 2), (2, 4)],
+            Self::TripleFirst => &[(0, 3), (3, 4)],
+            Self::TripleLast => &[(0, 1), (1, 4)],
+            Self::Quad => &[(0, 4)],
+        }
+    }
+}
+
+pub(in crate::app::ui) fn vector_register(
+    name: Option<&str>,
+    values: [u16; 4],
+    grouping: VectorGrouping,
+    palette: &Palette,
+) -> Div {
     vector_register_with(
-        register_name(name, px(24.)),
+        name.map(|name| register_name(name, px(24.))),
         values.map(Some),
+        grouping,
         palette,
         |_, cell| cell,
     )
 }
 
+/// The callback receives the original component range, before display order is reversed.
 pub(in crate::app::ui) fn vector_register_with<N, F, E>(
-    name: N,
+    name: Option<N>,
     values: [Option<u16>; 4],
+    grouping: VectorGrouping,
     palette: &Palette,
     mut customize_cell: F,
 ) -> Div
 where
     N: IntoElement,
-    F: FnMut(usize, Div) -> E,
+    F: FnMut(Range<usize>, Div) -> E,
     E: IntoElement,
 {
     register_frame(palette)
-        .child(name)
-        .children(values.into_iter().enumerate().map(|(index, value)| {
-            let cell = div()
+        .children(name)
+        .child(
+            div()
+                .flex()
                 .flex_1()
-                .px_1()
-                .py_1()
-                .bg(palette.background)
-                .border_l_1()
-                .border_color(palette.border)
-                .text_center()
-                .text_color(value.map_or(palette.foreground, rgb565_color))
-                .child(value.map_or_else(|| "----".to_owned(), |value| format!("{value:04X}")));
-            customize_cell(index, cell)
-        }))
+                .min_w_0()
+                .children(grouping.ranges().iter().map(|&(start, end)| {
+                    let cell = div()
+                        .flex()
+                        .justify_center()
+                        .items_center()
+                        .w(relative((end - start) as f32 / 4.))
+                        .px_1()
+                        .py_1()
+                        .bg(palette.background)
+                        .border_l_1()
+                        .border_color(palette.border)
+                        .children(
+                            cell_words(&values, start..end, palette)
+                                .map(|(text, color)| div().text_color(color).child(text)),
+                        );
+                    customize_cell(start..end, cell)
+                })),
+        )
+}
+
+fn cell_words<'a>(
+    values: &'a [Option<u16>; 4],
+    range: Range<usize>,
+    palette: &'a Palette,
+) -> impl Iterator<Item = (String, Hsla)> + 'a {
+    range
+        .rev()
+        .map(|index| word_presentation(values[index], palette))
+}
+
+fn word_presentation(value: Option<u16>, palette: &Palette) -> (String, Hsla) {
+    (
+        value.map_or_else(|| "----".to_owned(), |value| format!("{value:04X}")),
+        value.map_or(palette.foreground, rgb565_color),
+    )
 }
 
 fn register_frame(palette: &Palette) -> Div {
@@ -108,9 +175,11 @@ pub(in crate::app::ui) fn register_name(name: &str, width: gpui_kit::Pixels) -> 
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::{Hsla, TestAppContext, div, prelude::*, rgb};
+    use gpui_kit::{Hsla, TestAppContext, div, rgb};
 
-    use super::{rgb565_color, vector_register_with};
+    use super::{
+        VectorGrouping, cell_words, rgb565_color, vector_register_with, word_presentation,
+    };
     use crate::app::{install_theme, theme::Palette};
 
     #[test]
@@ -132,25 +201,98 @@ mod tests {
             gpui_kit::init(cx);
             install_theme(cx);
             let palette = Palette::from_global(cx);
-            let mut colors = Vec::new();
+            let mut ranges = Vec::new();
             let _row = vector_register_with(
-                div(),
+                None::<gpui_kit::Div>,
                 [Some(0xf800), None, Some(0x001f), Some(0)],
+                VectorGrouping::TripleLast,
                 &palette,
-                |_, mut cell| {
-                    colors.push(cell.style().text.color);
+                |range, cell| {
+                    ranges.push(range);
                     cell
                 },
             );
+            assert_eq!(ranges, [0..1, 1..4]);
             assert_eq!(
-                colors,
+                word_presentation(Some(0xf800), &palette),
+                ("F800".into(), rgb565_color(0xf800))
+            );
+            assert_eq!(
+                word_presentation(None, &palette),
+                ("----".into(), palette.foreground)
+            );
+            assert_eq!(
+                cell_words(&[Some(0x1234), None, Some(0xabcd), Some(0)], 0..4, &palette)
+                    .collect::<Vec<_>>(),
                 [
-                    Some(Hsla::from(rgb(0xff8080))),
-                    Some(palette.foreground),
-                    Some(Hsla::from(rgb(0x8080ff))),
-                    Some(Hsla::from(rgb(0x404040))),
+                    ("0000".into(), rgb565_color(0)),
+                    ("ABCD".into(), rgb565_color(0xabcd)),
+                    ("----".into(), palette.foreground),
+                    ("1234".into(), rgb565_color(0x1234)),
                 ]
             );
+            let _named = vector_register_with(
+                Some(div()),
+                [None; 4],
+                VectorGrouping::Words,
+                &palette,
+                |_, cell| cell,
+            );
+            for grouping in [
+                VectorGrouping::Words,
+                VectorGrouping::PairFirst,
+                VectorGrouping::PairMiddle,
+                VectorGrouping::PairLast,
+                VectorGrouping::Pairs,
+                VectorGrouping::TripleFirst,
+                VectorGrouping::TripleLast,
+                VectorGrouping::Quad,
+            ] {
+                let mut actual = Vec::new();
+                let _row = vector_register_with(
+                    None::<gpui_kit::Div>,
+                    [None; 4],
+                    grouping,
+                    &palette,
+                    |range, cell| {
+                        actual.push(range);
+                        cell
+                    },
+                );
+                let expected: Vec<_> = grouping
+                    .ranges()
+                    .iter()
+                    .map(|&(start, end)| start..end)
+                    .collect();
+                assert_eq!(actual, expected);
+            }
         });
+    }
+
+    #[test]
+    fn groupings_cover_exactly_the_contiguous_partitions() {
+        use VectorGrouping::*;
+        for (grouping, expected) in [
+            (Words, vec![1, 1, 1, 1]),
+            (PairFirst, vec![2, 1, 1]),
+            (PairMiddle, vec![1, 2, 1]),
+            (PairLast, vec![1, 1, 2]),
+            (Pairs, vec![2, 2]),
+            (TripleFirst, vec![3, 1]),
+            (TripleLast, vec![1, 3]),
+            (Quad, vec![4]),
+        ] {
+            let ranges = grouping.ranges();
+            assert_eq!(
+                ranges
+                    .iter()
+                    .map(|&(start, end)| end - start)
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(ranges.first().unwrap().0, 0);
+            assert_eq!(ranges.last().unwrap().1, 4);
+            assert!(ranges.windows(2).all(|pair| pair[0].1 == pair[1].0));
+        }
     }
 }
