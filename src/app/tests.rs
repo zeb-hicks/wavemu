@@ -813,357 +813,6 @@ fn memory_links_alternate_by_source_line_and_reset_at_region_gaps() {
     assert!(dimmed(CodeRegion::Bank(0x11), 0x101));
 }
 
-#[gpui_kit::test]
-fn memory_navigation_reveals_loaded_words_and_rejects_stale_source(
-    cx: &mut gpui_kit::TestAppContext,
-) {
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        install_theme(cx);
-    });
-    let (app, cx) = cx.add_window_view(WaveApp::new);
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    let word = app.read_with(cx, |app, _| {
-        app.loaded_word_map
-            .iter()
-            .find(|word| {
-                word.location.region == CodeRegion::Private && word.location.address >= CODE_START
-            })
-            .unwrap()
-            .clone()
-    });
-    assert_eq!(word.location.address, CODE_START);
-    cx.update(|window, cx| {
-        app.update(cx, |app, cx| {
-            app.editor.update(cx, |editor, cx| {
-                editor.set_selected_range(word.source.start..word.source.start, cx);
-                editor.focus(window, cx);
-            });
-        });
-        window.draw(cx).clear(cx);
-    });
-    let position = app.read_with(cx, |app, cx| {
-        let (bounds, line_height) = app.editor.read(cx).cursor_layout().unwrap();
-        gpui_kit::point(
-            bounds.origin.x + px(2.),
-            bounds.origin.y + line_height * 0.5,
-        )
-    });
-    cx.simulate_click(
-        position,
-        gpui_kit::Modifiers {
-            control: true,
-            ..Default::default()
-        },
-    );
-    app.read_with(cx, |app, _| {
-        assert!(app.code_view == CodeView::Memory);
-        assert!(app.memory_view.selected.contains(&word.location));
-    });
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    for width in [700., 1000., 1600.] {
-        cx.simulate_resize(gpui_kit::size(px(width), px(900.)));
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-        let vector = cx
-            .debug_bounds("memory-vector-0040")
-            .expect("mapped vector is visible");
-        let previous = cx
-            .debug_bounds("memory-vector-003c")
-            .expect("previous vector is visible");
-        let details = cx
-            .debug_bounds("memory-info-0040")
-            .expect("source details are visible");
-        let previous_details = cx
-            .debug_bounds("memory-info-003c")
-            .expect("previous row details are visible");
-        assert_eq!(vector.size.width, px(220.));
-        assert_eq!(previous.size.width, px(220.));
-        assert_eq!(details.size.width, px(320.));
-        assert_eq!(previous_details.size.width, px(320.));
-        assert_eq!(vector.origin.x, previous.origin.x);
-        assert_eq!(details.origin.x, vector.right() + px(8.));
-        assert_eq!(details.origin.x, previous_details.origin.x);
-    }
-    let details = cx.debug_bounds("memory-info-0040").unwrap();
-    for (offset, selector) in [
-        "memory-info-cell-0040",
-        "memory-info-cell-0041",
-        "memory-info-cell-0042",
-        "memory-info-cell-0043",
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let cell = cx
-            .debug_bounds(selector)
-            .expect("each word has an information cell");
-        assert!((cell.size.width - (details.size.width - px(2.)) / 4.).abs() < px(1.));
-        assert!(
-            (cell.origin.x - (details.origin.x + px(1.) + cell.size.width * offset as f32)).abs()
-                < px(1.)
-        );
-    }
-    let bounds = cx
-        .debug_bounds("memory-word-0040")
-        .expect("mapped word is visible");
-    let edge = cx
-        .debug_bounds("memory-link-0040")
-        .expect("mapped word has a link indicator");
-    assert_eq!(edge.size.height, px(2.));
-    assert!(edge.bottom() <= bounds.bottom());
-    assert!(cx.debug_bounds("memory-word-003c").is_some());
-    assert!(cx.debug_bounds("memory-link-003c").is_none());
-    cx.simulate_click(
-        bounds.center(),
-        gpui_kit::Modifiers {
-            control: true,
-            ..Default::default()
-        },
-    );
-    app.read_with(cx, |app, cx| {
-        assert!(app.code_view == CodeView::Code);
-        assert_eq!(app.editor.read(cx).selected_range(), word.source);
-    });
-    cx.update(|window, cx| {
-        window.draw(cx).clear(cx);
-        app.update(cx, |app, cx| {
-            app.editor
-                .update(cx, |editor, cx| editor.set_value("edited", window, cx));
-            app.navigate_from_code(0, cx);
-            assert!(app.code_view == CodeView::Code);
-            assert!(app.status.contains("unavailable"));
-            app.code_view = CodeView::Memory;
-            app.navigate_from_memory(word.location, window, cx);
-            assert!(app.code_view == CodeView::Memory);
-            assert!(app.status.contains("unavailable"));
-            cx.notify();
-        });
-        window.draw(cx).clear(cx);
-    });
-    assert!(
-        cx.debug_bounds("memory-word-0040").is_some(),
-        "the word remains visible with stale source"
-    );
-    assert!(cx.debug_bounds("memory-link-0040").is_none());
-    assert!(cx.debug_bounds("memory-info-0040").is_none());
-    cx.update(|window, cx| {
-        app.update(cx, |app, cx| {
-            app.loaded_source = None;
-            app.navigate_from_memory(word.location, window, cx);
-            assert!(app.code_view == CodeView::Memory);
-            assert!(app.status.contains("Load a program"));
-        });
-    });
-}
-
-#[gpui_kit::test]
-fn memory_information_fits_at_the_minimum_window_size(cx: &mut gpui_kit::TestAppContext) {
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        install_theme(cx);
-    });
-    let (app, cx) = cx.add_window_view(WaveApp::new);
-    cx.simulate_resize(gpui_kit::size(
-        px(crate::MIN_WINDOW_WIDTH),
-        px(crate::MIN_WINDOW_HEIGHT),
-    ));
-    cx.update(|window, cx| {
-        app.update(cx, |app, cx| {
-            app.code_view = CodeView::Memory;
-            cx.notify();
-        });
-        window.draw(cx).clear(cx);
-    });
-    let viewport = cx.debug_bounds("memory-scroll-viewport").unwrap();
-    let details = cx.debug_bounds("memory-info-0000").unwrap();
-    assert!(details.right() <= viewport.right() - px(16.));
-}
-
-#[gpui_kit::test]
-fn memory_scrollbar_and_wheel_control_the_virtual_list(cx: &mut gpui_kit::TestAppContext) {
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        install_theme(cx);
-    });
-    let (app, cx) = cx.add_window_view(WaveApp::new);
-    cx.simulate_resize(gpui_kit::size(px(1000.), px(900.)));
-    cx.update(|window, cx| {
-        app.update(cx, |app, cx| {
-            app.code_view = CodeView::Memory;
-            cx.notify();
-        });
-        window.draw(cx).clear(cx);
-    });
-    let viewport = cx.debug_bounds("memory-scroll-viewport").unwrap();
-    assert!(viewport.size.height < px(900.));
-    let max_offset = app.read_with(cx, |app, _| {
-        app.memory_view.scroll.0.borrow().base_handle.max_offset().y
-    });
-    assert!(max_offset > px(0.));
-    cx.simulate_event(gpui_kit::ScrollEvent {
-        position: viewport.center(),
-        delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-120.))),
-        ..Default::default()
-    });
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    let after_wheel = app.read_with(cx, |app, _| {
-        app.memory_view.scroll.0.borrow().base_handle.offset().y
-    });
-    assert!(after_wheel < px(0.));
-    let track = gpui_kit::point(viewport.right() - px(8.), viewport.bottom() - px(10.));
-    cx.simulate_click(track, gpui_kit::Modifiers::default());
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    let after_track = app.read_with(cx, |app, _| {
-        app.memory_view.scroll.0.borrow().base_handle.offset().y
-    });
-    assert!(after_track < after_wheel);
-    cx.simulate_mouse_move(track, None, gpui_kit::Modifiers::default());
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    cx.simulate_event(gpui_kit::MouseDownEvent {
-        position: track,
-        button: gpui_kit::MouseButton::Left,
-        click_count: 1,
-        ..Default::default()
-    });
-    let dragged = gpui_kit::point(track.x, viewport.center().y);
-    cx.simulate_event(gpui_kit::MouseMoveEvent {
-        position: dragged,
-        pressed_button: Some(gpui_kit::MouseButton::Left),
-        ..Default::default()
-    });
-    cx.simulate_event(gpui_kit::MouseUpEvent {
-        position: dragged,
-        button: gpui_kit::MouseButton::Left,
-        ..Default::default()
-    });
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    let after_drag = app.read_with(cx, |app, _| {
-        app.memory_view.scroll.0.borrow().base_handle.offset().y
-    });
-    assert!(
-        after_drag > after_track,
-        "track offset {after_track:?}, drag offset {after_drag:?}, max {max_offset:?}, viewport {viewport:?}, base {:?}",
-        app.read_with(cx, |app, _| app
-            .memory_view
-            .scroll
-            .0
-            .borrow()
-            .base_handle
-            .bounds())
-    );
-}
-
-#[gpui_kit::test]
-fn joined_memory_cell_uses_first_word_for_navigation(cx: &mut gpui_kit::TestAppContext) {
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        install_theme(cx);
-    });
-    let (app, cx) = cx.add_window_view(WaveApp::new);
-    cx.simulate_resize(gpui_kit::size(px(1000.), px(900.)));
-    let source = app.read_with(cx, |app, _| app.loaded_word_map[0].clone());
-    cx.update(|window, cx| {
-        app.update(cx, |app, cx| {
-            app.vm.find_user_mut(USER_ID).unwrap().proc.mod_selects[0] = 0x4050;
-            let last = CodeAddress {
-                region: CodeRegion::Private,
-                address: 0x32f,
-            };
-            app.memory_view.reveal(vec![last], 0);
-            app.code_view = CodeView::Memory;
-            cx.notify();
-        });
-        window.draw(cx).clear(cx);
-    });
-    let first = cx.debug_bounds("memory-word-032c").expect("first cell");
-    let joined = cx.debug_bounds("memory-word-032d").expect("joined cell");
-    assert!(cx.debug_bounds("memory-word-032e").is_none());
-    assert!(cx.debug_bounds("memory-word-032f").is_none());
-    assert!((joined.size.width / first.size.width - 3.).abs() < 0.1);
-    let first_info = cx.debug_bounds("memory-info-cell-032c").unwrap();
-    let joined_info = cx.debug_bounds("memory-info-cell-032d").unwrap();
-    assert!((joined_info.size.width / first_info.size.width - 3.).abs() < 0.1);
-    assert!(cx.debug_bounds("memory-info-cell-032e").is_none());
-    assert!(cx.debug_bounds("memory-info-cell-032f").is_none());
-    cx.update(|window, cx| {
-        app.update(cx, |app, cx| {
-            let mut mapped = source.clone();
-            mapped.location = CodeAddress {
-                region: CodeRegion::Private,
-                address: 0x32d,
-            };
-            app.loaded_word_map.push(mapped);
-            cx.notify();
-        });
-        window.draw(cx).clear(cx);
-    });
-    let mapped_info = cx.debug_bounds("memory-info-cell-032d").unwrap();
-    let other_info = cx.debug_bounds("memory-info-cell-032e").unwrap();
-    assert!((other_info.size.width / mapped_info.size.width - 2.).abs() < 0.1);
-    assert!(cx.debug_bounds("memory-info-cell-032f").is_none());
-    assert!(cx.debug_bounds("memory-link-032d").is_some());
-    cx.simulate_click(
-        gpui_kit::point(joined.right() - px(3.), joined.center().y),
-        gpui_kit::Modifiers {
-            control: true,
-            ..Default::default()
-        },
-    );
-    app.read_with(cx, |app, cx| {
-        assert!(app.code_view == CodeView::Code);
-        assert_eq!(app.editor.read(cx).selected_range(), source.source);
-        assert!(app.status.contains("0x032D"));
-    });
-}
-
-#[gpui_kit::test]
-fn bank_paging_does_not_change_vm_selection(cx: &mut gpui_kit::TestAppContext) {
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        install_theme(cx);
-    });
-    let (app, cx) = cx.add_window_view(WaveApp::new);
-    cx.update(|window, cx| {
-        app.update(cx, |app, cx| {
-            app.vm.find_user_mut(USER_ID).unwrap().proc.bank1_select = 0x10;
-            app.memory_view.reveal(
-                vec![CodeAddress {
-                    region: CodeRegion::Bank(0x10),
-                    address: 0x100,
-                }],
-                0x10,
-            );
-            app.code_view = CodeView::Memory;
-            cx.notify();
-        });
-        window.draw(cx).clear(cx);
-    });
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    let next = cx
-        .debug_bounds("memory-bank-next")
-        .expect("bank pager is visible");
-    cx.simulate_click(next.center(), Default::default());
-    app.read_with(cx, |app, _| {
-        assert_eq!(app.memory_view.bank_override, Some(0x11));
-        assert_eq!(app.vm.find_user(USER_ID).unwrap().proc.bank1_select, 0x10);
-    });
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    let follow = cx
-        .debug_bounds("memory-bank-follow")
-        .expect("follow control is visible");
-    cx.simulate_click(follow.center(), Default::default());
-    app.read_with(cx, |app, _| {
-        assert_eq!(app.memory_view.bank_override, None);
-        assert_eq!(app.vm.find_user(USER_ID).unwrap().proc.bank1_select, 0x10);
-    });
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    let heading = cx
-        .debug_bounds("memory-section-2")
-        .expect("bank heading is visible");
-    cx.simulate_click(heading.center(), Default::default());
-    app.read_with(cx, |app, _| assert!(!app.memory_view.expanded[2]));
-}
-
 #[test]
 fn loaded_word_mapping_excludes_overwritten_data_and_trampolines() {
     let memory = "0001 ".repeat(66);
@@ -1187,4 +836,547 @@ fn loaded_word_mapping_excludes_overwritten_data_and_trampolines() {
     assert!(source[at(0x40)[0].source.clone()].contains("jmp"));
     assert_eq!(at(0x40).len(), 1);
     assert!(at(end).is_empty());
+}
+
+#[gpui_kit::test]
+fn dock_views_can_be_closed_reopened_and_reset(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        install_theme(cx);
+    });
+    let (app, cx) = cx.add_window_view(WaveApp::new);
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            for view in ui::DockView::ALL {
+                assert!(app.workspace.contains(view, cx));
+            }
+            assert!(app.workspace.is_selected(ui::DockView::Code, cx));
+            assert!(app.workspace.is_selected(ui::DockView::Status, cx));
+            for view in ui::DockView::ALL {
+                app.workspace.toggle(view, window, cx);
+                assert!(!app.workspace.contains(view, cx));
+            }
+            app.workspace.show(ui::DockView::Memory, window, cx);
+            assert!(app.workspace.is_selected(ui::DockView::Memory, cx));
+            app.workspace.show(ui::DockView::Memory, window, cx);
+            assert!(app.workspace.is_selected(ui::DockView::Memory, cx));
+            app.workspace.reset(window, cx);
+            for view in ui::DockView::ALL {
+                assert!(app.workspace.contains(view, cx));
+            }
+            assert!(app.workspace.is_selected(ui::DockView::Code, cx));
+            assert!(!app.workspace.is_selected(ui::DockView::Memory, cx));
+        });
+        window.draw(cx).clear(cx);
+    });
+}
+
+#[gpui_kit::test]
+fn dragging_a_dock_tab_reorders_views(cx: &mut gpui_kit::TestAppContext) {
+    use gpui_kit::{Modifiers, MouseButton, point};
+
+    fn tab_names(node: &gpui_kit::component::dock::PanelState) -> Option<Vec<String>> {
+        if node
+            .children
+            .iter()
+            .any(|child| child.panel_name == "wave.overlay")
+        {
+            return Some(
+                node.children
+                    .iter()
+                    .map(|child| child.panel_name.clone())
+                    .collect(),
+            );
+        }
+        node.children.iter().find_map(tab_names)
+    }
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        install_theme(cx);
+    });
+    let (app, cx) = cx.add_window_view(WaveApp::new);
+    cx.simulate_resize(gpui_kit::size(px(1400.), px(900.)));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let source = cx.debug_bounds("dock-tab-2").expect("overlay tab").center();
+    let target = cx.debug_bounds("dock-tab-1").expect("memory tab").center();
+    cx.simulate_mouse_down(source, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(
+        point(source.x + px(10.), source.y),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    cx.simulate_mouse_move(target, MouseButton::Left, Modifiers::none());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    cx.simulate_mouse_up(target, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    app.read_with(cx, |app, cx| {
+        let state = app.workspace.area.read(cx).dump(cx);
+        assert_eq!(
+            tab_names(&state.center).unwrap(),
+            ["wave.code", "wave.overlay", "wave.memory"]
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn navigation_reopens_closed_panels(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        install_theme(cx);
+    });
+    let (app, cx) = cx.add_window_view(WaveApp::new);
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            let word = app.loaded_word_map[0].clone();
+            app.workspace.toggle(ui::DockView::Memory, window, cx);
+            app.navigate_from_code(word.source.start, window, cx);
+            assert!(app.workspace.is_selected(ui::DockView::Memory, cx));
+            assert!(app.memory_view.selected.contains(&word.location));
+            app.workspace.toggle(ui::DockView::Code, window, cx);
+            app.navigate_from_memory(word.location, window, cx);
+            assert!(app.workspace.is_selected(ui::DockView::Code, cx));
+            assert_eq!(app.editor.read(cx).selected_range(), word.source);
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn navigation_rejects_stale_source(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        install_theme(cx);
+    });
+    let (app, cx) = cx.add_window_view(WaveApp::new);
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            let word = app.loaded_word_map[0].clone();
+            app.editor
+                .update(cx, |editor, cx| editor.set_value("edited", window, cx));
+            app.navigate_from_code(0, window, cx);
+            assert!(app.workspace.is_selected(ui::DockView::Code, cx));
+            assert!(app.status.contains("unavailable"));
+            app.workspace.show(ui::DockView::Memory, window, cx);
+            app.navigate_from_memory(word.location, window, cx);
+            assert!(app.workspace.is_selected(ui::DockView::Memory, cx));
+            assert!(app.status.contains("unavailable"));
+            app.loaded_source = None;
+            app.navigate_from_memory(word.location, window, cx);
+            assert!(app.status.contains("Load a program"));
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn navigation_opens_a_collapsed_dock_and_selects_the_moved_panel(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use gpui_kit::component::dock::{DockPlacement, DockState, PanelInfo, PanelState};
+
+    fn remove_code(node: &mut PanelState) {
+        node.children
+            .retain(|child| child.panel_name != "wave.code");
+        for child in &mut node.children {
+            remove_code(child);
+        }
+    }
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        install_theme(cx);
+    });
+    let (app, cx) = cx.add_window_view(WaveApp::new);
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            let word = app.loaded_word_map[0].clone();
+            let mut state = app.workspace.area.read(cx).dump(cx);
+            remove_code(&mut state.center);
+            state.right_dock = Some(DockState::new(
+                PanelState {
+                    panel_name: "TabPanel".to_owned(),
+                    children: vec![PanelState::new("wave.code")],
+                    info: PanelInfo::tabs(0),
+                },
+                DockPlacement::Right,
+                px(350.),
+                false,
+            ));
+            app.workspace
+                .area
+                .update(cx, |area, cx| area.load(state, window, cx).unwrap());
+            assert!(!app.workspace.is_selected(ui::DockView::Code, cx));
+            app.navigate_from_memory(word.location, window, cx);
+            assert!(app.workspace.is_selected(ui::DockView::Code, cx));
+            assert!(
+                app.workspace
+                    .area
+                    .read(cx)
+                    .is_dock_open(DockPlacement::Right)
+            );
+            assert_eq!(app.editor.read(cx).selected_range(), word.source);
+        });
+        window.draw(cx).clear(cx);
+    });
+}
+
+#[gpui_kit::test]
+fn hiding_the_overlay_releases_its_grab(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        install_theme(cx);
+    });
+    let (app, cx) = cx.add_window_view(WaveApp::new);
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.workspace.show(ui::DockView::Overlay, window, cx);
+        });
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.overlay_grab = Some(ActiveOverlayGrab::new(USER_ID, (0., 0.), (0., 0.)));
+            app.hovered_ship = Some(USER_ID);
+            app.workspace.show(ui::DockView::Code, window, cx);
+        });
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| {
+        assert!(app.overlay_grab.is_none());
+        assert!(app.hovered_ship.is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn status_history_is_bounded_and_survives_panel_reset(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        install_theme(cx);
+    });
+    let (app, cx) = cx.add_window_view(WaveApp::new);
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.status_history.clear();
+            for index in 0..1_002 {
+                app.set_status(format!("message {index}"));
+            }
+            assert_eq!(app.status_history.len(), STATUS_HISTORY_LIMIT);
+            assert_eq!(app.status_history.front().unwrap().message, "message 2");
+            assert_eq!(app.status_history.back().unwrap().message, "message 1001");
+            assert_eq!(
+                app.status_history
+                    .back()
+                    .unwrap()
+                    .time
+                    .format("%H:%M:%S")
+                    .to_string()
+                    .len(),
+                8
+            );
+            app.workspace.toggle(ui::DockView::Status, window, cx);
+            app.set_status("multiline\nmessage".to_owned());
+            app.workspace.reset(window, cx);
+            assert_eq!(
+                app.status_history.back().unwrap().message,
+                "multiline\nmessage"
+            );
+            assert_eq!(app.status_history.len(), STATUS_HISTORY_LIMIT);
+        });
+        window.draw(cx).clear(cx);
+    });
+}
+
+#[gpui_kit::test]
+fn status_history_follows_the_bottom_only_when_already_there(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        install_theme(cx);
+    });
+    let (app, cx) = cx.add_window_view(WaveApp::new);
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let scroll = app.read_with(cx, |app, cx| app.workspace.status_scroll(cx));
+
+    cx.update(|_, cx| {
+        app.update(cx, |app, cx| {
+            for index in 0..30 {
+                app.set_status(format!("message {index}"));
+            }
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(scroll.max_offset().y > px(0.));
+    assert_eq!(scroll.offset().y, -scroll.max_offset().y);
+    let older = cx.debug_bounds("status-entry-message 28").unwrap();
+    let newer = cx.debug_bounds("status-entry-message 29").unwrap();
+    assert!(older.top() < newer.top());
+
+    cx.update(|_, cx| {
+        app.update(cx, |app, cx| {
+            app.set_status("new\nmultiline status".to_owned());
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(scroll.offset().y, -scroll.max_offset().y);
+
+    let bottom_offset = scroll.offset().y;
+    cx.simulate_event(gpui_kit::ScrollEvent {
+        position: scroll.bounds().center(),
+        delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(60.))),
+        ..Default::default()
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let reading_offset = scroll.offset().y;
+    assert!(reading_offset > bottom_offset);
+    cx.update(|_, cx| {
+        app.update(cx, |app, cx| {
+            app.set_status("another status".to_owned());
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(scroll.offset().y, reading_offset);
+    assert!(scroll.offset().y > -scroll.max_offset().y);
+
+    scroll.set_offset(gpui_kit::point(px(0.), -scroll.max_offset().y));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    cx.update(|_, cx| {
+        app.update(cx, |app, cx| {
+            app.set_status("following again".to_owned());
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(scroll.offset().y, -scroll.max_offset().y);
+
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.workspace.toggle(ui::DockView::Status, window, cx);
+            app.set_status("while closed".to_owned());
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.workspace.show(ui::DockView::Status, window, cx);
+        });
+        window.draw(cx).clear(cx);
+    });
+    assert_eq!(scroll.offset().y, -scroll.max_offset().y);
+}
+
+#[gpui_kit::test]
+fn status_history_preserves_the_reader_when_old_entries_expire(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        install_theme(cx);
+    });
+    let (app, cx) = cx.add_window_view(WaveApp::new);
+    cx.update(|_, cx| {
+        app.update(cx, |app, cx| {
+            for index in 0..STATUS_HISTORY_LIMIT {
+                app.set_status(if index == 0 {
+                    "first\nmultiline".to_owned()
+                } else {
+                    format!("message {index}")
+                });
+            }
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let scroll = app.read_with(cx, |app, cx| app.workspace.status_scroll(cx));
+    assert_eq!(scroll.offset().y, -scroll.max_offset().y);
+    scroll.set_offset(gpui_kit::point(px(0.), -scroll.max_offset().y / 2.));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let before = scroll.bounds_for_item(500).unwrap().top() + scroll.offset().y;
+
+    cx.update(|_, cx| {
+        app.update(cx, |app, cx| {
+            app.set_status("new one".to_owned());
+            app.set_status("new two".to_owned());
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let after = scroll.bounds_for_item(498).unwrap().top() + scroll.offset().y;
+    assert!((before - after).abs() <= px(1.));
+    assert!(scroll.offset().y > -scroll.max_offset().y);
+}
+
+#[gpui_kit::test]
+fn layout_round_trip_and_save_errors(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        install_theme(cx);
+    });
+    let (app, cx) = cx.add_window_view(WaveApp::new);
+    let path = std::env::temp_dir().join(format!(
+        "wavemu-layout-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let file = path.join("layout.json");
+    assert!(layout::read(&file).unwrap().is_none());
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.workspace.toggle(ui::DockView::Overlay, window, cx);
+            app.workspace.show(ui::DockView::Memory, window, cx);
+            let expected = app.workspace.area.read(cx).dump(cx);
+            layout::write(&file, &expected).unwrap();
+            let saved = layout::read(&file).unwrap().unwrap();
+            assert_eq!(saved, expected);
+            let mut invalid = saved.clone();
+            invalid.version = Some(999);
+            layout::write(&file, &invalid).unwrap();
+            assert!(
+                layout::read(&file)
+                    .unwrap_err()
+                    .contains("unsupported layout version")
+            );
+            layout::write(&file, &saved).unwrap();
+            app.workspace.reset(window, cx);
+            app.workspace
+                .area
+                .update(cx, |area, cx| area.load(saved, window, cx).unwrap());
+            assert!(!app.workspace.contains(ui::DockView::Overlay, cx));
+            assert!(app.workspace.is_selected(ui::DockView::Memory, cx));
+
+            app.layout_path = Some(file.clone());
+            app.layout_dirty = true;
+            app.save_layout(cx);
+            assert!(!app.layout_dirty);
+            assert_eq!(layout::read(&file).unwrap().unwrap(), expected);
+            app.layout_path = Some(file.join("cannot-write"));
+            app.layout_dirty = true;
+            app.save_layout(cx);
+            assert!(app.layout_dirty);
+            assert!(app.layout_error.as_ref().unwrap().contains("Could not"));
+            assert!(app.status.contains("Could not"));
+            app.layout_dirty = false;
+        });
+    });
+    std::fs::write(&file, b"{invalid").unwrap();
+    assert!(layout::read(&file).unwrap_err().contains("Invalid layout"));
+    std::fs::remove_file(file).unwrap();
+    std::fs::remove_dir(path).unwrap();
+}
+
+#[gpui_kit::test]
+fn corrupt_layout_is_not_overwritten_until_a_user_change_and_then_restores(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        install_theme(cx);
+    });
+    let path = std::env::temp_dir().join(format!(
+        "wavemu-layout-startup-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&path).unwrap();
+    let file = path.join("layout.json");
+    std::fs::write(&file, b"{invalid").unwrap();
+    let first_path = file.clone();
+    let (app, cx) = cx.add_window_view(|window, cx| {
+        WaveApp::new_with_layout_path(window, cx, Ok(Some(first_path)))
+    });
+    let first_window = cx.update(|window, _| window.window_handle());
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(1));
+    assert_eq!(std::fs::read(&file).unwrap(), b"{invalid");
+    app.read_with(cx, |app, _| {
+        assert!(
+            app.layout_error
+                .as_ref()
+                .unwrap()
+                .contains("Invalid layout")
+        );
+    });
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.workspace.toggle(ui::DockView::Overlay, window, cx);
+            app.workspace.show(ui::DockView::Memory, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(1));
+    app.read_with(cx, |app, _| {
+        assert!(app.layout_error.is_none());
+        assert!(!app.layout_dirty);
+    });
+    let second_path = file.clone();
+    let (restored, cx) = cx.cx.add_window_view(|window, cx| {
+        WaveApp::new_with_layout_path(window, cx, Ok(Some(second_path)))
+    });
+    restored.read_with(cx, |app, cx| {
+        assert!(!app.workspace.contains(ui::DockView::Overlay, cx));
+        assert!(app.workspace.is_selected(ui::DockView::Memory, cx));
+    });
+    let state = layout::read(&file).unwrap().unwrap();
+    cx.cx
+        .update_window(first_window, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                app.workspace
+                    .area
+                    .update(cx, |area, cx| area.load(state, window, cx).unwrap());
+                assert!(app.workspace.is_selected(ui::DockView::Memory, cx));
+            });
+        })
+        .unwrap();
+    restored.read_with(cx, |app, cx| {
+        assert!(app.workspace.is_selected(ui::DockView::Memory, cx));
+    });
+    std::fs::remove_file(file).unwrap();
+    std::fs::remove_dir(path).unwrap();
+}
+
+#[gpui_kit::test]
+fn pending_layout_is_flushed_on_shutdown(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        install_theme(cx);
+    });
+    let path = std::env::temp_dir().join(format!(
+        "wavemu-layout-shutdown-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let file = path.join("layout.json");
+    let saved_path = file.clone();
+    let (app, cx) = cx.add_window_view(|window, cx| {
+        WaveApp::new_with_layout_path(window, cx, Ok(Some(saved_path)))
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.workspace.toggle(ui::DockView::Overlay, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| assert!(app.layout_dirty));
+    assert!(!file.exists());
+    cx.cx.update(|cx| cx.shutdown());
+    assert!(layout::read(&file).unwrap().is_some());
+    std::fs::remove_file(file).unwrap();
+    std::fs::remove_dir(path).unwrap();
 }

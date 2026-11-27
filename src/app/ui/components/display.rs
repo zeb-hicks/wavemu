@@ -4,7 +4,7 @@ use gpui_kit::{Div, Hsla, IntoElement, div, prelude::*, px, relative, rgb};
 
 use crate::app::theme::Palette;
 
-pub(in crate::app::ui) fn panel(title: &'static str, palette: &Palette) -> Div {
+pub(in crate::app::ui) fn panel(palette: &Palette) -> Div {
     div()
         .flex()
         .flex_col()
@@ -14,7 +14,6 @@ pub(in crate::app::ui) fn panel(title: &'static str, palette: &Palette) -> Div {
         .border_1()
         .border_color(palette.border)
         .rounded(palette.radius)
-        .child(label(title, true, palette))
 }
 
 pub(in crate::app::ui) fn label(text: &str, emphasized: bool, palette: &Palette) -> Div {

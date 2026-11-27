@@ -17,22 +17,7 @@ const MIN_ROTATION_SWEEP: f32 = std::f32::consts::TAU / 48.;
 const MAX_ROTATION_SWEEP: f32 = std::f32::consts::TAU * 0.8;
 const ROTATION_SPEED_HALVING_STEP: f32 = 256.;
 
-pub(super) fn render(
-    app: &mut WaveApp,
-    palette: &Palette,
-    cx: &mut Context<WaveApp>,
-) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_col()
-        .gap_4()
-        .w(px(420.))
-        .child(cpu_panel(app, palette))
-        .child(register_panel(app, palette))
-        .child(ship_panel(app, palette, cx))
-}
-
-fn cpu_panel(app: &mut WaveApp, palette: &Palette) -> Div {
+pub(super) fn cpu_panel(app: &mut WaveApp, palette: &Palette) -> Div {
     let instruction = next_instruction(&mut app.vm).unwrap_or_else(|| "unavailable".to_owned());
     let (pc, current_word) = if let Some(user) = app.vm.find_user(crate::app::USER_ID) {
         let proc = &user.proc;
@@ -42,7 +27,7 @@ fn cpu_panel(app: &mut WaveApp, palette: &Palette) -> Div {
         (CODE_START, 0)
     };
 
-    panel("CPU", palette)
+    panel(palette)
         .child(label(&format!("PC  0x{pc:04X}"), false, palette))
         .child(label(
             &format!("NEXT  0x{current_word:04X}  {instruction}"),
@@ -51,8 +36,8 @@ fn cpu_panel(app: &mut WaveApp, palette: &Palette) -> Div {
         ))
 }
 
-fn register_panel(app: &mut WaveApp, palette: &Palette) -> Div {
-    panel("REGISTERS", palette).child(register_grid(app, palette))
+pub(super) fn register_panel(app: &mut WaveApp, palette: &Palette) -> Div {
+    panel(palette).child(register_grid(app, palette))
 }
 
 fn register_grid(app: &mut WaveApp, palette: &Palette) -> Div {
@@ -99,7 +84,7 @@ fn register_elements(app: &mut WaveApp, palette: &Palette) -> Vec<Div> {
     registers
 }
 
-fn ship_panel(app: &mut WaveApp, palette: &Palette, cx: &mut Context<WaveApp>) -> Div {
+pub(super) fn ship_panel(app: &mut WaveApp, palette: &Palette, cx: &mut Context<WaveApp>) -> Div {
     let mut entity_positions = Vec::new();
     app.vm.users_apply(|candidate, _| {
         entity_positions.push((
@@ -109,7 +94,7 @@ fn ship_panel(app: &mut WaveApp, palette: &Palette, cx: &mut Context<WaveApp>) -
     });
 
     let Some(user) = app.vm.find_user(crate::app::USER_ID) else {
-        return panel("SHIP HUD", palette).child(label("No ship state yet", false, palette));
+        return panel(palette).child(label("No ship state yet", false, palette));
     };
 
     let ship = &user.ship;
@@ -119,7 +104,7 @@ fn ship_panel(app: &mut WaveApp, palette: &Palette, cx: &mut Context<WaveApp>) -
         &entity_positions,
     );
 
-    panel("SHIP HUD", palette).child(ship_hud(
+    panel(palette).child(ship_hud(
         ship.phy.heading,
         (ship.phy.vel.x, ship.phy.vel.y),
         (ship.phy.accel.x, ship.phy.accel.y),

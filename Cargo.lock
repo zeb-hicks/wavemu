@@ -7947,8 +7947,11 @@ dependencies = [
 name = "wavemu"
 version = "0.1.0"
 dependencies = [
+ "chrono",
+ "dirs 6.0.0",
  "gpui-kit",
  "meivm2",
+ "serde_json",
  "waveasm",
 ]
 

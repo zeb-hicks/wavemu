@@ -1,14 +1,16 @@
 mod components;
 mod debugger;
+mod dock;
 mod memory;
 mod overlay;
 
+use super::WaveApp;
 use super::theme::Palette;
-use super::{CodeView, WaveApp};
-use components::{button, label, run_state_indicator, tick_rate_control};
-use gpui_kit::base::{Tab, Tabs};
-use gpui_kit::component::input::Editor;
-use gpui_kit::{Context, Div, IntoElement, Render, Window, div, prelude::*, px, relative};
+use components::{button, run_state_indicator, tick_rate_control};
+use dock::View;
+use gpui_kit::component::button::Button;
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_kit::{Context, Div, IntoElement, Render, Window, div, prelude::*, px};
 
 impl Render for WaveApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -33,7 +35,15 @@ fn app_layout(
         .bg(palette.background)
         .text_color(palette.foreground)
         .child(toolbar(app, window, cx, palette))
-        .child(workspace(app, palette, cx))
+        .child(
+            div()
+                .flex_1()
+                .min_h(px(0.))
+                .child(app.workspace.area.clone()),
+        )
+        .when_some(app.layout_error.as_ref(), |this, error| {
+            this.child(div().text_color(palette.danger).child(error.clone()))
+        })
 }
 
 fn toolbar(
@@ -73,6 +83,39 @@ fn file_controls(cx: &mut Context<WaveApp>, palette: &Palette) -> Div {
         .child(div().w(px(1.)).h(px(24.)).bg(palette.border))
         .child(button("Auth", palette).id("auth"))
         .child(button("Upload", palette).id("upload"))
+        .child(views_menu(cx))
+}
+
+fn views_menu(cx: &mut Context<WaveApp>) -> impl IntoElement {
+    let app = cx.weak_entity();
+    Button::new("views")
+        .label("Views")
+        .dropdown_menu(move |mut menu, _, cx| {
+            for view in View::ALL {
+                let checked = app
+                    .upgrade()
+                    .is_some_and(|app| app.read(cx).workspace.contains(view, cx));
+                let target = app.clone();
+                menu = menu.item(PopupMenuItem::new(view.title()).checked(checked).on_click(
+                    move |_, window, cx| {
+                        let _ = target.update(cx, |app, cx| {
+                            app.workspace.toggle(view, window, cx);
+                            cx.notify();
+                        });
+                    },
+                ));
+            }
+            let target = app.clone();
+            menu.separator()
+                .item(
+                    PopupMenuItem::new("Reset Layout").on_click(move |_, window, cx| {
+                        let _ = target.update(cx, |app, cx| {
+                            app.workspace.reset(window, cx);
+                            cx.notify();
+                        });
+                    }),
+                )
+        })
 }
 
 fn execution_controls(
@@ -119,108 +162,4 @@ fn execution_controls(
         )
 }
 
-fn workspace(app: &mut WaveApp, palette: &Palette, cx: &mut Context<WaveApp>) -> Div {
-    div()
-        .flex()
-        .flex_1()
-        .gap_4()
-        .child(editor_column(app, palette, cx))
-        .child(debugger::render(app, palette, cx))
-}
-
-fn editor_column(app: &mut WaveApp, palette: &Palette, cx: &mut Context<WaveApp>) -> Div {
-    let status = app.status.clone();
-
-    div()
-        .flex()
-        .flex_col()
-        .flex_1()
-        .gap_2()
-        .child(code_view_tabs(app, cx, palette))
-        .child(code_view_panel(app, palette, cx))
-        .child(label(&status, false, palette))
-}
-
-fn code_view_tabs(app: &WaveApp, cx: &mut Context<WaveApp>, palette: &Palette) -> Tabs {
-    let code_selected = app.code_view == CodeView::Code;
-    let overlay_selected = app.code_view == CodeView::StreamOverlay;
-    let memory_selected = app.code_view == CodeView::Memory;
-
-    Tabs::new("code-view-tabs")
-        .flex()
-        .gap_1()
-        .child(code_tab(
-            Tab::new("code-view-code").on_click(cx.listener(|this, _, _, cx| {
-                this.release_overlay_grab();
-                this.hovered_ship = None;
-                this.code_view = CodeView::Code;
-                cx.notify();
-            })),
-            "Code",
-            code_selected,
-            palette,
-        ))
-        .child(code_tab(
-            Tab::new("code-view-memory").on_click(cx.listener(|this, _, _, cx| {
-                this.release_overlay_grab();
-                this.hovered_ship = None;
-                this.code_view = CodeView::Memory;
-                cx.notify();
-            })),
-            "Memory",
-            memory_selected,
-            palette,
-        ))
-        .child(code_tab(
-            Tab::new("code-view-stream-overlay").on_click(cx.listener(|this, _, _, cx| {
-                this.release_overlay_grab();
-                this.code_view = CodeView::StreamOverlay;
-                cx.notify();
-            })),
-            "VM Stream Overlay",
-            overlay_selected,
-            palette,
-        ))
-}
-
-fn code_tab(tab: Tab, text: &'static str, selected: bool, palette: &Palette) -> Tab {
-    tab.selected(selected)
-        .px_3()
-        .py_2()
-        .text_size(px(12.))
-        .text_color(if selected {
-            palette.button_foreground
-        } else {
-            palette.muted_foreground
-        })
-        .bg(if selected {
-            palette.button
-        } else {
-            palette.surface
-        })
-        .border_1()
-        .border_color(palette.border)
-        .rounded(palette.radius)
-        .cursor_pointer()
-        .child(text)
-}
-
-fn code_view_panel(app: &mut WaveApp, palette: &Palette, cx: &mut Context<WaveApp>) -> Div {
-    let code_view = app.code_view;
-
-    div()
-        .flex_1()
-        .bg(palette.surface)
-        .border_1()
-        .border_color(palette.input_border)
-        .rounded(palette.radius)
-        .when(code_view == CodeView::Code, |this| {
-            this.child(Editor::new(&app.editor).h(relative(1.)).bordered(false))
-        })
-        .when(code_view == CodeView::StreamOverlay, |this| {
-            this.child(overlay::render(app, palette, cx))
-        })
-        .when(code_view == CodeView::Memory, |this| {
-            this.child(memory::render(app, palette, cx))
-        })
-}
+pub(super) use dock::{View as DockView, Workspace};

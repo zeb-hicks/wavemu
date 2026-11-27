@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, hash_map::RandomState},
+    collections::{BTreeSet, VecDeque, hash_map::RandomState},
     hash::{BuildHasher, Hash, Hasher},
     path::{Path, PathBuf},
     rc::Rc,
@@ -24,6 +24,7 @@ use meivm2::{
 use waveasm::{AssembledProgram, AssemblyDiagnostic, assemble, assemble_with_diagnostics};
 
 mod diagnostics;
+mod layout;
 mod memory;
 mod source_map;
 mod syntax;
@@ -32,6 +33,13 @@ mod ui;
 
 use diagnostics::{compiler_diagnostics, compiler_error_underlines, compiler_range_highlights};
 use source_map::{CodeAddress, CodeRegion, source_line_range};
+
+const STATUS_HISTORY_LIMIT: usize = 1_000;
+
+struct StatusEntry {
+    time: chrono::DateTime<chrono::Local>,
+    message: String,
+}
 
 const SAMPLE: &str = include_str!("../examples/banks.w2s");
 const BOIDS_SAMPLE: &str = include_str!("../examples/boids.w2s");
@@ -62,13 +70,6 @@ enum VmRunState {
     Halted,
     Running,
     Breakpoint(u16),
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CodeView {
-    Code,
-    Memory,
-    StreamOverlay,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -126,7 +127,15 @@ pub(crate) struct WaveApp {
     loaded_source: Option<String>,
     current_file: Option<PathBuf>,
     run_state: VmRunState,
-    code_view: CodeView,
+    workspace: ui::Workspace,
+    layout_error: Option<String>,
+    layout_path: Option<PathBuf>,
+    layout_ready: bool,
+    layout_generation: u64,
+    layout_dirty: bool,
+    _layout_subscription: Subscription,
+    _layout_quit_subscription: Subscription,
+    _layout_release_subscription: Subscription,
     memory_view: memory::MemoryView,
     run_generation: u64,
     compile_generation: u64,
@@ -139,10 +148,25 @@ pub(crate) struct WaveApp {
     show_radar_contacts: bool,
     show_primary_ship_identifier: bool,
     status: String,
+    status_history: VecDeque<StatusEntry>,
+    status_generation: u64,
 }
 
 impl WaveApp {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let path = if cfg!(test) {
+            Ok(None)
+        } else {
+            layout::path().map(Some)
+        };
+        Self::new_with_layout_path(window, cx, path)
+    }
+
+    fn new_with_layout_path(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        path: Result<Option<PathBuf>, String>,
+    ) -> Self {
         let editor = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
                 .language("wave2")
@@ -230,10 +254,57 @@ impl WaveApp {
                 .max(MAX_TICK_RATE as f64)
                 .validate(|value, _| parse_tick_rate(value).is_some())
         });
-        let editor_navigation_subscription =
-            cx.subscribe(&editor, |this, _, event: &EditorControlClickEvent, cx| {
-                this.navigate_from_code(event.offset, cx);
-            });
+        let editor_navigation_subscription = cx.subscribe_in(
+            &editor,
+            window,
+            |this, _, event: &EditorControlClickEvent, window, cx| {
+                this.navigate_from_code(event.offset, window, cx);
+            },
+        );
+        let workspace = ui::Workspace::new(cx.weak_entity(), window, cx);
+        let mut layout_error = None;
+        let layout_path = match path {
+            Ok(Some(path)) => {
+                match layout::read(&path) {
+                    Ok(Some(state)) => {
+                        if let Err(error) = workspace
+                            .area
+                            .update(cx, |area, cx| area.load(state, window, cx))
+                        {
+                            layout_error = Some(format!("Could not restore layout: {error}"));
+                            workspace.reset(window, cx);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => layout_error = Some(error),
+                }
+                Some(path)
+            }
+            Ok(None) => None,
+            Err(error) => {
+                layout_error = Some(error);
+                None
+            }
+        };
+        let layout_subscription = cx.subscribe(
+            &workspace.area,
+            |this, _, event: &gpui_kit::component::dock::DockEvent, cx| {
+                if matches!(event, gpui_kit::component::dock::DockEvent::LayoutChanged) {
+                    this.schedule_layout_save(cx);
+                }
+            },
+        );
+        let layout_quit_subscription = cx.on_app_quit(|this, cx| {
+            this.save_layout(cx);
+            async {}
+        });
+        let layout_release_subscription = cx.on_release(|this, cx| {
+            this.save_layout(cx);
+            if let Some(error) = &this.layout_error {
+                eprintln!("{error}");
+            }
+            this.workspace.unregister(cx);
+        });
 
         let mut app = Self {
             editor,
@@ -260,7 +331,15 @@ impl WaveApp {
             loaded_source: None,
             current_file: None,
             run_state: VmRunState::Halted,
-            code_view: CodeView::Code,
+            workspace,
+            layout_error,
+            layout_path,
+            layout_ready: false,
+            layout_generation: 0,
+            layout_dirty: false,
+            _layout_subscription: layout_subscription,
+            _layout_quit_subscription: layout_quit_subscription,
+            _layout_release_subscription: layout_release_subscription,
             memory_view: memory::MemoryView::default(),
             run_generation: 0,
             compile_generation: 0,
@@ -273,15 +352,80 @@ impl WaveApp {
             show_radar_contacts: true,
             show_primary_ship_identifier: true,
             status: "Edit the sample, then assemble and load it.".to_owned(),
+            status_history: VecDeque::new(),
+            status_generation: 0,
         };
+        app.set_status("Edit the sample, then assemble and load it.".to_owned());
+        if let Some(error) = app.layout_error.clone() {
+            app.set_status(error);
+        }
         populate_preview_users(&mut app.vm);
         app.update_bank_section_tints(cx);
         app.compile_and_load(cx);
+        let weak = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = weak.update(cx, |app, _| app.layout_ready = true);
+        });
         app
     }
 
     fn compile_and_load(&mut self, cx: &mut Context<Self>) {
         self.compile_current_source(true, cx);
+    }
+
+    fn set_status(&mut self, message: String) {
+        self.status = message.clone();
+        self.status_generation = self.status_generation.wrapping_add(1);
+        if self.status_history.len() == STATUS_HISTORY_LIMIT {
+            self.status_history.pop_front();
+        }
+        self.status_history.push_back(StatusEntry {
+            time: chrono::Local::now(),
+            message,
+        });
+    }
+
+    fn schedule_layout_save(&mut self, cx: &mut Context<Self>) {
+        if !self.layout_ready || self.layout_path.is_none() {
+            return;
+        }
+        self.layout_dirty = true;
+        self.layout_generation = self.layout_generation.wrapping_add(1);
+        let generation = self.layout_generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.layout_generation == generation {
+                    this.save_layout(cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn save_layout(&mut self, cx: &mut App) {
+        if !self.layout_dirty {
+            return;
+        }
+        let Some(path) = self.layout_path.as_deref() else {
+            return;
+        };
+        let state = self.workspace.area.read(cx).dump(cx);
+        match layout::write(path, &state) {
+            Ok(()) => {
+                self.layout_dirty = false;
+                self.layout_error = None;
+            }
+            Err(error) => {
+                if self.layout_error.as_deref() != Some(&error) {
+                    self.set_status(error.clone());
+                }
+                self.layout_error = Some(error);
+            }
+        }
     }
 
     fn open_file(&mut self, cx: &mut Context<Self>) {
@@ -318,7 +462,7 @@ impl WaveApp {
                 Ok((source, path)) => {
                     let editor = this.editor.clone();
                     if cx
-                        .with_window(editor.entity_id(), |window, cx| {
+                        .with_window(this.workspace.area.entity_id(), |window, cx| {
                             editor.update(cx, |state, cx| state.set_value(source, window, cx));
                         })
                         .is_some()
@@ -329,14 +473,15 @@ impl WaveApp {
                         this.current_file = Some(path);
                         this.compile_and_load(cx);
                     } else {
-                        this.status =
+                        this.set_status(
                             "Could not load the file because the editor window is unavailable."
-                                .to_owned();
+                                .to_owned(),
+                        );
                         cx.notify();
                     }
                 }
                 Err(error) => {
-                    this.status = error;
+                    this.set_status(error);
                     cx.notify();
                 }
             });
@@ -382,7 +527,7 @@ impl WaveApp {
                     let message = format!("Could not open save dialog: {error}");
                     if let Some(entity) = this.upgrade() {
                         entity.update(cx, |this, cx| {
-                            this.status = message;
+                            this.set_status(message);
                             cx.notify();
                         });
                     }
@@ -392,7 +537,7 @@ impl WaveApp {
                     let message = format!("Save dialog response failed: {error}");
                     if let Some(entity) = this.upgrade() {
                         entity.update(cx, |this, cx| {
-                            this.status = message;
+                            this.set_status(message);
                             cx.notify();
                         });
                     }
@@ -422,11 +567,11 @@ impl WaveApp {
                 entity.update(cx, |this, cx| match result {
                     Ok(()) => {
                         this.current_file = Some(path);
-                        this.status = format!("Saved {display_path}.");
+                        this.set_status(format!("Saved {display_path}."));
                         cx.notify();
                     }
                     Err(error) => {
-                        this.status = format!("Could not save {display_path}: {error}");
+                        this.set_status(format!("Could not save {display_path}: {error}"));
                         cx.notify();
                     }
                 });
@@ -468,7 +613,7 @@ impl WaveApp {
                     Err(error) => {
                         self.pending_auto_program = None;
                         self.clear_jump_decorations(cx);
-                        self.status = error;
+                        self.set_status(error);
                         cx.notify();
                         return;
                     }
@@ -476,27 +621,29 @@ impl WaveApp {
                 self.update_jump_decorations(&source, &program, &regions, cx);
                 if let Err(error) = validate_program(&program) {
                     self.pending_auto_program = None;
-                    self.status = error;
+                    self.set_status(error);
                 } else if load_while_running || self.run_state != VmRunState::Running {
                     self.load_compiled_program(program, source, cx);
                 } else {
                     self.pending_auto_program = Some((program.clone(), source));
-                    self.status = format!(
+                    self.set_status(format!(
                         "Assembled {} code words, {} memory words and {} banks; halt the CPU to load.",
                         program.code.len(),
                         program.memory.len(),
                         program.banks.len()
-                    );
+                    ));
                 }
             }
             Err(diagnostics) => {
                 self.clear_jump_decorations(cx);
                 self.update_compiler_diagnostics(&source, &diagnostics, cx);
-                self.status = diagnostics
-                    .iter()
-                    .map(|diagnostic| diagnostic.formatted_message.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n");
+                self.set_status(
+                    diagnostics
+                        .iter()
+                        .map(|diagnostic| diagnostic.formatted_message.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                );
             }
         }
         cx.notify();
@@ -584,12 +731,12 @@ impl WaveApp {
         cx: &mut Context<Self>,
     ) {
         self.load_program(&program, &source);
-        self.status = format!(
+        self.set_status(format!(
             "Assembled and loaded {} code words, {} memory words and {} banks.",
             program.code.len(),
             program.memory.len(),
             program.banks.len()
-        );
+        ));
         self.program = Some(program);
         self.sync_vm_breakpoints(cx);
         self.update_execution_line(cx);
@@ -630,11 +777,12 @@ impl WaveApp {
 
     fn mapping_is_current(&mut self, cx: &mut Context<Self>) -> bool {
         match self.loaded_source.as_deref() {
-            None => self.status = "Load a program before navigating memory.".to_owned(),
+            None => self.set_status("Load a program before navigating memory.".to_owned()),
             Some(source) if self.editor.read(cx).text().to_string() != source => {
-                self.status =
+                self.set_status(
                     "Memory navigation is unavailable until the loaded source matches the editor."
-                        .to_owned();
+                        .to_owned(),
+                );
             }
             Some(_) => return true,
         }
@@ -642,7 +790,7 @@ impl WaveApp {
         false
     }
 
-    fn navigate_from_code(&mut self, offset: usize, cx: &mut Context<Self>) {
+    fn navigate_from_code(&mut self, offset: usize, window: &mut Window, cx: &mut Context<Self>) {
         if !self.mapping_is_current(cx) {
             return;
         }
@@ -668,16 +816,15 @@ impl WaveApp {
             .map(|word| word.location)
             .collect::<Vec<_>>();
         if locations.is_empty() {
-            self.status = "This source line has no loaded memory words.".to_owned();
+            self.set_status("This source line has no loaded memory words.".to_owned());
         } else {
             let active_bank = self
                 .vm
                 .find_user(USER_ID)
                 .map_or(0, |user| user.proc.bank1_select);
             self.memory_view.reveal(locations, active_bank);
-            self.release_overlay_grab();
-            self.code_view = CodeView::Memory;
-            self.status = "Showing loaded words for the selected source line.".to_owned();
+            self.workspace.show(ui::DockView::Memory, window, cx);
+            self.set_status("Showing loaded words for the selected source line.".to_owned());
         }
         cx.notify();
     }
@@ -705,15 +852,15 @@ impl WaveApp {
                     }
                 }
             });
-            self.code_view = CodeView::Code;
+            self.workspace.show(ui::DockView::Code, window, cx);
             self.editor
                 .update(cx, |editor, cx| editor.focus(window, cx));
-            self.status = format!("Source for address 0x{:04X}.", location.address);
+            self.set_status(format!("Source for address 0x{:04X}.", location.address));
         } else {
-            self.status = format!(
+            self.set_status(format!(
                 "Address 0x{:04X} has no loaded source mapping.",
                 location.address
-            );
+            ));
         }
         cx.notify();
     }
@@ -727,10 +874,10 @@ impl WaveApp {
         self.vm.user_halt(USER_ID);
         if let Some(address) = breakpoint_hit {
             self.run_state = VmRunState::Breakpoint(address);
-            self.status = format!("Stopped at breakpoint 0x{address:04X}.");
+            self.set_status(format!("Stopped at breakpoint 0x{address:04X}."));
         } else {
             self.run_state = VmRunState::Halted;
-            self.status = "Executed one Wave2 tick.".to_owned();
+            self.set_status("Executed one Wave2 tick.".to_owned());
         }
         self.load_pending_program_if_halted(cx);
         self.update_execution_line(cx);
@@ -742,21 +889,21 @@ impl WaveApp {
             return;
         }
         if self.program.is_none() {
-            self.status = "Assemble a program before running it.".to_owned();
+            self.set_status("Assemble a program before running it.".to_owned());
             cx.notify();
             return;
         }
         let source = self.editor.read(cx).text().to_string();
         if self.loaded_source.as_deref() != Some(source.as_str()) {
-            self.status = "Assemble the current source before running it.".to_owned();
+            self.set_status("Assemble the current source before running it.".to_owned());
             cx.notify();
             return;
         }
         let Some(tick_rate) = parse_tick_rate(self.tick_rate_input.read(cx).value().as_ref())
         else {
-            self.status = format!(
+            self.set_status(format!(
                 "Tick rate must be a whole number from {MIN_TICK_RATE} to {MAX_TICK_RATE}."
-            );
+            ));
             cx.notify();
             return;
         };
@@ -766,7 +913,7 @@ impl WaveApp {
         let run_generation = self.run_generation;
         self.vm.user_run(USER_ID);
         self.run_state = VmRunState::Running;
-        self.status = format!("Running at {tick_rate} ticks per second.");
+        self.set_status(format!("Running at {tick_rate} ticks per second."));
         self.update_execution_line(cx);
         cx.notify();
 
@@ -794,7 +941,9 @@ impl WaveApp {
                     if this.loaded_source.as_deref() != Some(current_source.as_str()) {
                         this.vm.user_halt(USER_ID);
                         this.run_state = VmRunState::Halted;
-                        this.status = "Source changed; assemble it before continuing.".to_owned();
+                        this.set_status(
+                            "Source changed; assemble it before continuing.".to_owned(),
+                        );
                         this.load_pending_program_if_halted(cx);
                         this.update_execution_line(cx);
                         cx.notify();
@@ -808,7 +957,7 @@ impl WaveApp {
                         changed
                     });
                     if rate_changed {
-                        this.status = format!("Running at {} ticks per second.", this.tick_rate);
+                        this.set_status(format!("Running at {} ticks per second.", this.tick_rate));
                     }
 
                     tick_accumulator = (tick_accumulator + elapsed * f64::from(this.tick_rate))
@@ -820,7 +969,7 @@ impl WaveApp {
                         this.tick_vm(ticks_to_run);
                         if let Some(address) = this.vm_breakpoint_hit() {
                             this.run_state = VmRunState::Breakpoint(address);
-                            this.status = format!("Stopped at breakpoint 0x{address:04X}.");
+                            this.set_status(format!("Stopped at breakpoint 0x{address:04X}."));
                             this.load_pending_program_if_halted(cx);
                             this.update_execution_line(cx);
                             cx.notify();
@@ -832,7 +981,7 @@ impl WaveApp {
                             .is_some_and(|user| user.proc.is_running)
                         {
                             this.run_state = VmRunState::Halted;
-                            this.status = "CPU halted.".to_owned();
+                            this.set_status("CPU halted.".to_owned());
                             this.load_pending_program_if_halted(cx);
                             this.update_execution_line(cx);
                             cx.notify();
@@ -864,12 +1013,12 @@ impl WaveApp {
                 self.load_program(&program, &source);
                 self.sync_vm_breakpoints(cx);
             }
-            self.status = "CPU reset and program restarted.".to_owned();
+            self.set_status("CPU reset and program restarted.".to_owned());
         } else {
             self.cancel_run();
             self.vm.user_halt(USER_ID);
             self.run_state = VmRunState::Halted;
-            self.status = "Assemble a program before restarting.".to_owned();
+            self.set_status("Assemble a program before restarting.".to_owned());
         }
         self.load_pending_program_if_halted(cx);
         self.update_execution_line(cx);
@@ -880,7 +1029,7 @@ impl WaveApp {
         self.cancel_run();
         self.vm.user_halt(USER_ID);
         self.run_state = VmRunState::Halted;
-        self.status = "CPU halted.".to_owned();
+        self.set_status("CPU halted.".to_owned());
         self.load_pending_program_if_halted(cx);
         self.update_execution_line(cx);
         cx.notify();
@@ -989,7 +1138,7 @@ impl WaveApp {
             Ok(regions) => regions,
             Err(error) => {
                 self.bank_section_decorations.clear(cx);
-                self.status = error;
+                self.set_status(error);
                 cx.notify();
                 return;
             }
