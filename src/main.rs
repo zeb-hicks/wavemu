@@ -10,7 +10,7 @@ fn main() {
         gpui_kit::open_window(
             WindowOptions {
                 titlebar: Some(gpui_kit::TitlebarOptions {
-                    title: Some("Wave2 Studio".into()),
+                    title: Some("Wave2 Emulator".into()),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -18,6 +18,6 @@ fn main() {
             cx,
             |window, cx| cx.new(|cx| WaveApp::new(window, cx)),
         )
-        .expect("failed to open Wave2 Studio window");
+        .expect("failed to open Wave2 Emulator window");
     });
 }

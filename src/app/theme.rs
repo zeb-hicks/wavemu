@@ -1,12 +1,12 @@
 use gpui_kit::component::{Theme, ThemeMode, ThemeRegistry};
 use gpui_kit::{App, Hsla, Pixels, px, rgb};
 
-const SYNTAX_THEME_NAME: &str = "Wave2 Studio Syntax";
+const SYNTAX_THEME_NAME: &str = "Wave2 Syntax";
 const SYNTAX_THEME_CONFIG: &str = r##"
 {
   "themes": [
     {
-      "name": "Wave2 Studio Syntax",
+      "name": "Wave2 Syntax",
       "mode": "dark",
       "highlight": {
         "syntax": {
