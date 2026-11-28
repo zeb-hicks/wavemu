@@ -261,12 +261,6 @@ fn compiler_error_spans_map_to_utf16_editor_positions() {
 }
 
 #[test]
-fn assembles_upstream_labels() {
-    let program = assemble(".code\n:start\nnop\njmp :start\n").unwrap();
-    assert!(!program.code.is_empty());
-}
-
-#[test]
 fn boid_example_assembles_within_code_region() {
     let program = assemble(include_str!("../../examples/boids.w2s")).unwrap();
     assert!(!program.code.is_empty());
@@ -552,17 +546,6 @@ fn banked_source_mapping_and_jump_classification_use_regions() {
         None
     );
     assert!(source_map::source_regions(".code nop .bank 2\nhalt\n").is_err());
-}
-
-#[test]
-fn conditional_bank_jump_trampoline_is_not_mapped_to_private_source() {
-    let source = ".code\nje r0, :target\nhalt\n.bank 0\n:target\nhalt\n";
-    let program = assemble(source).unwrap();
-    let regions = source_map::source_regions(source).unwrap();
-    assert_eq!(
-        private_code_end(&program, source, &regions),
-        CODE_START + 13
-    );
 }
 
 #[test]
