@@ -109,12 +109,15 @@ pub(crate) struct WaveApp {
     bank_section_decorations: RangeDecorationCollection,
     tinted_bank: Option<u16>,
     execution_line_decorations: RangeDecorationCollection,
+    active_line_decorations: RangeDecorationCollection,
+    synced_cursor: Option<usize>,
     execution_gutter_decorations: GutterDecorationCollection,
     compiler_range_highlights: RangeDecorationCollection,
     compiler_underlines: RangeDecorationCollection,
     _breakpoint_subscription: Subscription,
     _editor_change_subscription: Subscription,
     _editor_navigation_subscription: Subscription,
+    _editor_cursor_subscription: Subscription,
     tick_rate_input: Entity<InputState>,
     tick_rate: u32,
     vm: Box<SimulationVM>,
@@ -186,6 +189,7 @@ impl WaveApp {
             jump_decorations,
             bank_section_decorations,
             execution_line_decorations,
+            active_line_decorations,
             execution_gutter_decorations,
             compiler_range_highlights,
             compiler_underlines,
@@ -197,6 +201,7 @@ impl WaveApp {
             state.set_gutter_decorations_after_line_numbers_width(jump_gutter_width(0), cx);
             let bank_sections = state.create_range_decorations_collection(Vec::new(), cx);
             let execution_line = state.create_range_decorations_collection(Vec::new(), cx);
+            let active_line = state.create_range_decorations_collection(Vec::new(), cx);
             let compiler_highlights = state.create_range_decorations_collection(Vec::new(), cx);
             let compiler_underlines = state.create_range_decorations_collection(Vec::new(), cx);
             (
@@ -204,6 +209,7 @@ impl WaveApp {
                 jumps,
                 bank_sections,
                 execution_line,
+                active_line,
                 execution_gutter,
                 compiler_highlights,
                 compiler_underlines,
@@ -239,6 +245,7 @@ impl WaveApp {
             cx.subscribe(&editor, move |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.memory_view.selected.clear();
+                    this.synced_cursor = None;
                     this.memory_source_current = this
                         .loaded_source
                         .as_ref()
@@ -258,6 +265,9 @@ impl WaveApp {
                 this.navigate_from_code(event.offset, window, cx);
             },
         );
+        let editor_cursor_subscription = cx.observe(&editor, |this, _, cx| {
+            this.sync_active_line(cx);
+        });
         let tick_rate_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(DEFAULT_TICK_RATE.to_string())
@@ -318,12 +328,15 @@ impl WaveApp {
             bank_section_decorations,
             tinted_bank: None,
             execution_line_decorations,
+            active_line_decorations,
+            synced_cursor: None,
             execution_gutter_decorations,
             compiler_range_highlights,
             compiler_underlines,
             _breakpoint_subscription: breakpoint_subscription,
             _editor_change_subscription: editor_change_subscription,
             _editor_navigation_subscription: editor_navigation_subscription,
+            _editor_cursor_subscription: editor_cursor_subscription,
             tick_rate_input,
             tick_rate: DEFAULT_TICK_RATE,
             vm: SimulationVM::new(),
@@ -749,6 +762,7 @@ impl WaveApp {
         self.program = Some(program);
         self.sync_vm_breakpoints(cx);
         self.update_execution_line(cx);
+        self.sync_active_line(cx);
     }
 
     fn load_pending_program_if_halted(&mut self, cx: &mut Context<Self>) {
@@ -778,6 +792,7 @@ impl WaveApp {
         self.private_code_end = private_code_end;
         self.loaded_word_map = loaded_word_map;
         self.memory_view.selected.clear();
+        self.synced_cursor = None;
         self.loaded_source = Some(source.to_owned());
         self.memory_source_current = true;
         self.run_state = VmRunState::Halted;
@@ -797,20 +812,9 @@ impl WaveApp {
         false
     }
 
-    fn navigate_from_code(&mut self, offset: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.mapping_is_current(cx) {
-            return;
-        }
-        let source = self
-            .loaded_source
-            .as_deref()
-            .expect("current mapping has loaded source");
-        let line = source.as_bytes()[..offset.min(source.len())]
-            .iter()
-            .filter(|&&byte| byte == b'\n')
-            .count();
+    fn line_locations(&self, source: &str, line: usize) -> Vec<CodeAddress> {
         let Some(range) = source_line_range(source, line) else {
-            return;
+            return Vec::new();
         };
         let mut locations = self
             .loaded_word_map
@@ -824,6 +828,48 @@ impl WaveApp {
             .collect::<Vec<_>>();
         let source_region = self.source_regions.get(line).copied().flatten();
         locations.sort_by_key(|location| (Some(location.region) != source_region, *location));
+        locations
+    }
+
+    fn sync_active_line(&mut self, cx: &mut Context<Self>) {
+        let cursor = self.editor.read(cx).cursor();
+        if self.synced_cursor == Some(cursor) {
+            return;
+        }
+        self.synced_cursor = Some(cursor);
+        let source = self.editor.read(cx).text().to_string();
+        let line = line_at_offset(&source, cursor);
+        let theme = gpui_kit::component::Theme::global(cx);
+        let color = theme.foreground.alpha(0.05);
+        match source_line_range(&source, line) {
+            Some(range) => self.active_line_decorations.set(
+                vec![
+                    RangeDecoration::new(range)
+                        .with_style(RangeDecorationStyle::LineFill)
+                        .with_color(color),
+                ],
+                cx,
+            ),
+            None => self.active_line_decorations.clear(cx),
+        }
+        self.memory_view.selected = if self.loaded_source.as_deref() == Some(source.as_str()) {
+            self.line_locations(&source, line)
+        } else {
+            Vec::new()
+        };
+        cx.notify();
+    }
+
+    fn navigate_from_code(&mut self, offset: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.mapping_is_current(cx) {
+            return;
+        }
+        let source = self
+            .loaded_source
+            .as_deref()
+            .expect("current mapping has loaded source");
+        let line = line_at_offset(source, offset);
+        let locations = self.line_locations(source, line);
         if locations.is_empty() {
             self.set_status("This source line has no loaded memory words.".to_owned());
         } else {
@@ -1361,6 +1407,13 @@ fn private_code_end(
         .any(|jump| jump.switches_bank);
     let generated_words = if has_trampoline { 9 } else { 0 };
     CODE_START + (program.code.len() - generated_words) as u16
+}
+
+fn line_at_offset(source: &str, offset: usize) -> usize {
+    source.as_bytes()[..offset.min(source.len())]
+        .iter()
+        .filter(|&&byte| byte == b'\n')
+        .count()
 }
 
 fn code_address(address: u16, bank: u16) -> CodeAddress {

@@ -39,7 +39,7 @@ impl Default for MemoryView {
         Self {
             scroll: ScrollHandle::new(),
             expanded: [true, true, true, false, false, false, false],
-            bank_override: None,
+            bank_override: Some(MEM_BLOCK_START as u16),
             selected: Vec::new(),
             pending_reveal: None,
             hovered: None,
