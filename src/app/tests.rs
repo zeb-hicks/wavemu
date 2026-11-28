@@ -403,7 +403,10 @@ fn conditional_bank_jump_trampoline_is_not_mapped_to_private_source() {
     let source = ".code\nje r0, :target\nhalt\n.bank 0\n:target\nhalt\n";
     let program = assemble(source).unwrap();
     let regions = source_map::source_regions(source).unwrap();
-    assert_eq!(private_code_end(&program, source, &regions), CODE_START + 6);
+    assert_eq!(
+        private_code_end(&program, source, &regions),
+        CODE_START + 13
+    );
 }
 
 #[test]
@@ -415,7 +418,163 @@ fn multiple_bank_jumps_on_one_line_and_unicode_labels_are_mapped() {
     let jumps = source_map::labelled_jumps(source, &program.source_map, &regions);
     assert_eq!(jumps.len(), 2);
     assert!(jumps.iter().all(|jump| jump.switches_bank));
-    assert_eq!(private_code_end(&program, source, &regions), CODE_START + 5);
+    assert_eq!(
+        private_code_end(&program, source, &regions),
+        CODE_START + 11
+    );
+    let mapping = source_map::loaded_word_map(
+        source,
+        &program,
+        &regions,
+        private_code_end(&program, source, &regions),
+    )
+    .unwrap();
+    assert_eq!(mapping.iter().filter(|word| word.generated).count(), 19);
+    for word in &mapping {
+        if word.location.region == CodeRegion::Private
+            && (CODE_START..CODE_START + 10).contains(&word.location.address)
+        {
+            assert!(word.generated);
+            assert_eq!(
+                word.source_parts,
+                vec![source_line_range(source, 1).unwrap()]
+            );
+        }
+    }
+}
+
+#[test]
+fn generated_mapping_distinguishes_mixed_instructions_and_banks() {
+    let source = ".code\nnop jmp :far nop je r0, :far halt\n.bank 1\n:far\nnop\njmp :other\n.bank 2\n:other\nhalt\n";
+    let program = assemble(source).unwrap();
+    let regions = source_map::source_regions(source).unwrap();
+    let end = private_code_end(&program, source, &regions);
+    assert_eq!(end, CODE_START + 20);
+    let mapping = source_map::loaded_word_map(source, &program, &regions, end).unwrap();
+    let generated = |region, address| {
+        mapping
+            .iter()
+            .find(|word| word.location == CodeAddress { region, address })
+            .unwrap()
+            .generated
+    };
+    for offset in 0..20 {
+        assert_eq!(
+            generated(CodeRegion::Private, CODE_START + offset),
+            (1..6).contains(&offset) || (7..19).contains(&offset)
+        );
+    }
+    assert!(!generated(CodeRegion::Bank(0x11), 0x100));
+    for address in 0x101..0x106 {
+        assert!(generated(CodeRegion::Bank(0x11), address));
+    }
+    for address in end..end + 9 {
+        let word = mapping
+            .iter()
+            .find(|word| word.location == code_address(address, 0))
+            .unwrap();
+        assert!(word.generated);
+        assert_eq!(
+            word.source_parts,
+            vec![
+                source_line_range(source, 1).unwrap(),
+                source_line_range(source, 5).unwrap()
+            ]
+        );
+    }
+}
+
+#[test]
+fn bank_jump_without_space_before_label_is_mapped() {
+    let source = ".code\njmp:target\n.bank 1\n:target\nhalt\n";
+    let program = assemble(source).unwrap();
+    let regions = source_map::source_regions(source).unwrap();
+    let end = private_code_end(&program, source, &regions);
+    assert_eq!(end, CODE_START + 5);
+    let mapping = source_map::loaded_word_map(source, &program, &regions, end).unwrap();
+    assert_eq!(mapping.iter().filter(|word| word.generated).count(), 14);
+}
+
+#[test]
+fn generated_mapping_rejects_mismatched_program() {
+    let source = ".code\njmp :target\n.bank 1\n:target\nhalt\n";
+    let mut program = assemble(source).unwrap();
+    let regions = source_map::source_regions(source).unwrap();
+    let end = private_code_end(&program, source, &regions);
+    program.code[0] = 0;
+    let error = source_map::loaded_word_map(source, &program, &regions, end).unwrap_err();
+    assert!(error.contains("normalized assembly changed the program"));
+}
+
+#[test]
+fn shared_trampoline_entries_preserve_private_source_mapping() {
+    let source = ".code\njmp :first\nje r0, :alias\njmp :first\nhalt\n.bank 1\n:first\n:alias\nnop\njmp :other\n.bank 2\n:other\nhalt\n";
+    let program = assemble(source).unwrap();
+    let regions = source_map::source_regions(source).unwrap();
+    let end = private_code_end(&program, source, &regions);
+    assert_eq!(end, CODE_START + 23);
+    assert_eq!(program.code.len(), 23 + 9);
+
+    let mapping = source_map::loaded_word_map(source, &program, &regions, end).unwrap();
+    for (offset, line) in [(0, 1), (5, 2), (17, 3), (22, 4)] {
+        let location = code_address(CODE_START + offset, 0);
+        assert_eq!(
+            source_map::banked_source_line_for_address(
+                &program.source_map,
+                &regions,
+                location,
+                end
+            ),
+            Some(line)
+        );
+        assert!(mapping.iter().any(|word| {
+            word.location == location && word.source == source_line_range(source, line).unwrap()
+        }));
+    }
+    for address in end..CODE_START + program.code.len() as u16 {
+        let location = code_address(address, 0);
+        assert_eq!(
+            source_map::banked_source_line_for_address(
+                &program.source_map,
+                &regions,
+                location,
+                end
+            ),
+            None
+        );
+        assert!(mapping.iter().any(|word| word.location == location
+            && word.generated
+            && word.source_parts.len() == 4));
+    }
+}
+
+#[test]
+fn trampoline_boundary_handles_direct_jumps_and_banked_only_sources() {
+    for (source, expected_end, generated_words) in [
+        (".code\n:local\njmp :local\nhalt\n", CODE_START + 3, 0),
+        (
+            ".bank 1\njmp :target\n.bank 2\n:target\nhalt\n",
+            CODE_START,
+            9,
+        ),
+    ] {
+        let program = assemble(source).unwrap();
+        let regions = source_map::source_regions(source).unwrap();
+        let end = private_code_end(&program, source, &regions);
+        assert_eq!(end, expected_end);
+        assert_eq!(
+            program.code.len(),
+            usize::from(end - CODE_START) + generated_words
+        );
+        assert!(
+            !source_map::loaded_word_map(source, &program, &regions, end)
+                .unwrap()
+                .iter()
+                .any(|word| word.location.region == CodeRegion::Private
+                    && word.location.address >= end
+                    && !word.generated)
+        );
+    }
 }
 
 #[test]
@@ -610,6 +769,7 @@ fn labelled_jumps_resolve_conditional_and_unconditional_endpoints() {
         [
             source_map::LabelledJump {
                 source_line: 5,
+                source_offset: source.find("je r0").unwrap(),
                 target_line: 8,
                 conditional: true,
                 switches_bank: false,
@@ -617,6 +777,7 @@ fn labelled_jumps_resolve_conditional_and_unconditional_endpoints() {
             },
             source_map::LabelledJump {
                 source_line: 6,
+                source_offset: source.find("jump :done").unwrap(),
                 target_line: 8,
                 conditional: false,
                 switches_bank: false,
@@ -624,6 +785,7 @@ fn labelled_jumps_resolve_conditional_and_unconditional_endpoints() {
             },
             source_map::LabelledJump {
                 source_line: 7,
+                source_offset: source.find("jne r1").unwrap(),
                 target_line: 3,
                 conditional: true,
                 switches_bank: false,
@@ -631,6 +793,7 @@ fn labelled_jumps_resolve_conditional_and_unconditional_endpoints() {
             },
             source_map::LabelledJump {
                 source_line: 12,
+                source_offset: source.find("jmp :finish").unwrap(),
                 target_line: 13,
                 conditional: false,
                 switches_bank: false,
@@ -807,7 +970,7 @@ fn memory_cell_control_click_navigates_to_the_pointed_word(cx: &mut gpui_kit::Te
         app.update(cx, |app, cx| {
             app.editor
                 .update(cx, |editor, cx| editor.set_value(source, window, cx));
-            app.load_program(&program, source);
+            app.load_program(&program, source).unwrap();
             app.workspace.show(ui::DockView::Memory, window, cx);
             cx.notify();
         });
@@ -843,7 +1006,7 @@ fn source_navigation_reveals_memory_and_rejects_stale_source(cx: &mut gpui_kit::
         app.update(cx, |app, cx| {
             app.editor
                 .update(cx, |editor, cx| editor.set_value(source, window, cx));
-            app.load_program(&program, source);
+            app.load_program(&program, source).unwrap();
             app.navigate_from_code(source.find("0001").unwrap(), window, cx);
             assert!(app.workspace.is_selected(ui::DockView::Memory, cx));
             assert_eq!(app.memory_view.selected.len(), 2);
@@ -875,7 +1038,7 @@ fn source_navigation_scrolls_to_a_previously_hidden_bank_row(cx: &mut gpui_kit::
         app.update(cx, |app, cx| {
             app.editor
                 .update(cx, |editor, cx| editor.set_value(source, window, cx));
-            app.load_program(&program, source);
+            app.load_program(&program, source).unwrap();
             app.memory_view.expanded[2] = false;
             app.navigate_from_code(source.find("set r1").unwrap(), window, cx);
         });
@@ -900,6 +1063,94 @@ fn source_navigation_scrolls_to_a_previously_hidden_bank_row(cx: &mut gpui_kit::
 }
 
 #[gpui_kit::test]
+fn generated_jump_navigation_prefers_inline_bank_and_maps_shared_sources(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        install_theme(cx);
+    });
+    let (app, cx) = cx.add_window_view(WaveApp::new);
+    let source = ".bank 1\njmp :target\nnop\njmp :target\n.bank 2\n:target\nhalt\n";
+    let program = assemble(source).unwrap();
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.editor
+                .update(cx, |editor, cx| editor.set_value(source, window, cx));
+            app.load_program(&program, source).unwrap();
+            app.navigate_from_code(source.find("jmp").unwrap(), window, cx);
+            assert_eq!(
+                app.memory_view.selected[0],
+                CodeAddress {
+                    region: CodeRegion::Bank(0x11),
+                    address: 0x100
+                }
+            );
+            assert_eq!(app.memory_view.bank_override, Some(0x11));
+            assert_eq!(app.memory_view.selected.len(), 14);
+            let shared = code_address(CODE_START, 0);
+            let word = app
+                .loaded_word_map
+                .iter()
+                .find(|word| word.location == shared)
+                .unwrap();
+            assert_eq!(
+                word.source_parts,
+                vec![
+                    source_line_range(source, 1).unwrap(),
+                    source_line_range(source, 3).unwrap()
+                ]
+            );
+            app.navigate_from_memory(shared, window, cx);
+            assert_eq!(
+                app.editor.read(cx).selected_range(),
+                source_line_range(source, 1).unwrap()
+            );
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn generated_memory_hover_has_tooltip_only_for_current_source(cx: &mut gpui_kit::TestAppContext) {
+    use gpui_kit::{Modifiers, MouseButton, point};
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        install_theme(cx);
+    });
+    let (app, cx) = cx.add_window_view(WaveApp::new);
+    let source = ".code\njmp :target\n.bank 1\n:target\nhalt\n";
+    let program = assemble(source).unwrap();
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.editor
+                .update(cx, |editor, cx| editor.set_value(source, window, cx));
+            app.load_program(&program, source).unwrap();
+            app.memory_view.expanded[0] = false;
+            app.workspace.show(ui::DockView::Memory, window, cx);
+        });
+        window.draw(cx).clear(cx);
+    });
+    let bounds = app.read_with(cx, |app, _| app.memory_view.scroll.bounds());
+    let position = bounds.origin + point(px(60.), px(60.));
+    cx.simulate_mouse_move(position, MouseButton::Left, Modifiers::none());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.memory_view.hovered, Some(CODE_START))
+    });
+    assert!(cx.debug_bounds("memory-tooltip-0040").is_some());
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.editor
+                .update(cx, |editor, cx| editor.set_value("changed", window, cx));
+            app.memory_source_current = false;
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    assert!(cx.debug_bounds("memory-tooltip-0040").is_none());
+}
+
+#[gpui_kit::test]
 fn joined_memory_cell_control_click_uses_pointed_word(cx: &mut gpui_kit::TestAppContext) {
     use gpui_kit::{Modifiers, MouseButton, point};
     cx.update(|cx| {
@@ -913,7 +1164,7 @@ fn joined_memory_cell_control_click_uses_pointed_word(cx: &mut gpui_kit::TestApp
         app.update(cx, |app, cx| {
             app.editor
                 .update(cx, |editor, cx| editor.set_value(source, window, cx));
-            app.load_program(&program, source);
+            app.load_program(&program, source).unwrap();
             for word in &mut app.loaded_word_map {
                 if word.location.address < 3 {
                     word.location.address += 0x305;
@@ -1010,7 +1261,7 @@ fn loaded_word_mapping_handles_memory_fragments_and_banked_instructions() {
     let program = assemble(source).unwrap();
     let regions = source_map::source_regions(source).unwrap();
     let end = private_code_end(&program, source, &regions);
-    let mapping = source_map::loaded_word_map(source, &program, &regions, end);
+    let mapping = source_map::loaded_word_map(source, &program, &regions, end).unwrap();
     let lookup = |region, address| {
         mapping
             .iter()
@@ -1056,7 +1307,8 @@ fn memory_fragments_do_not_claim_intervening_code_lines() {
         &program,
         &regions,
         private_code_end(&program, source, &regions),
-    );
+    )
+    .unwrap();
     let word = mapping
         .iter()
         .find(|word| word.location == code_address(0, 0))
@@ -1081,7 +1333,8 @@ fn memory_links_alternate_by_source_line_and_reset_at_region_gaps() {
         &program,
         &regions,
         private_code_end(&program, source, &regions),
-    );
+    )
+    .unwrap();
     let dimmed = |region, address| {
         mapping
             .iter()
@@ -1107,7 +1360,7 @@ fn loaded_word_mapping_excludes_overwritten_data_and_trampolines() {
     let program = assemble(&source).unwrap();
     let regions = source_map::source_regions(&source).unwrap();
     let end = private_code_end(&program, &source, &regions);
-    let mapping = source_map::loaded_word_map(&source, &program, &regions, end);
+    let mapping = source_map::loaded_word_map(&source, &program, &regions, end).unwrap();
     let at = |address| {
         mapping
             .iter()
@@ -1122,7 +1375,7 @@ fn loaded_word_mapping_excludes_overwritten_data_and_trampolines() {
     };
     assert!(source[at(0x40)[0].source.clone()].contains("jmp"));
     assert_eq!(at(0x40).len(), 1);
-    assert!(at(end).is_empty());
+    assert!(at(end)[0].generated);
 }
 
 #[gpui_kit::test]

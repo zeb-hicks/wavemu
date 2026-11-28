@@ -736,7 +736,10 @@ impl WaveApp {
         source: String,
         cx: &mut Context<Self>,
     ) {
-        self.load_program(&program, &source);
+        if let Err(error) = self.load_program(&program, &source) {
+            self.set_status(error);
+            return;
+        }
         self.set_status(format!(
             "Assembled and loaded {} code words, {} memory words and {} banks.",
             program.code.len(),
@@ -761,25 +764,24 @@ impl WaveApp {
         }
     }
 
-    fn load_program(&mut self, program: &AssembledProgram, source: &str) {
+    fn load_program(&mut self, program: &AssembledProgram, source: &str) -> Result<(), String> {
+        let regions = source_map::source_regions(source)?;
+        let private_code_end = private_code_end(program, source, &regions);
+        let loaded_word_map =
+            source_map::loaded_word_map(source, program, &regions, private_code_end)?;
         self.cancel_run();
         self.release_overlay_grab();
         self.executing_instruction = None;
         load_program_into_user(&mut self.vm, USER_ID, program)
             .expect("loaded programs have been validated");
-        self.source_regions =
-            source_map::source_regions(source).expect("loaded source regions have been validated");
-        self.private_code_end = private_code_end(program, source, &self.source_regions);
-        self.loaded_word_map = source_map::loaded_word_map(
-            source,
-            program,
-            &self.source_regions,
-            self.private_code_end,
-        );
+        self.source_regions = regions;
+        self.private_code_end = private_code_end;
+        self.loaded_word_map = loaded_word_map;
         self.memory_view.selected.clear();
         self.loaded_source = Some(source.to_owned());
         self.memory_source_current = true;
         self.run_state = VmRunState::Halted;
+        Ok(())
     }
 
     fn mapping_is_current(&mut self, cx: &mut Context<Self>) -> bool {
@@ -810,7 +812,7 @@ impl WaveApp {
         let Some(range) = source_line_range(source, line) else {
             return;
         };
-        let locations = self
+        let mut locations = self
             .loaded_word_map
             .iter()
             .filter(|word| {
@@ -820,6 +822,8 @@ impl WaveApp {
             })
             .map(|word| word.location)
             .collect::<Vec<_>>();
+        let source_region = self.source_regions.get(line).copied().flatten();
+        locations.sort_by_key(|location| (Some(location.region) != source_region, *location));
         if locations.is_empty() {
             self.set_status("This source line has no loaded memory words.".to_owned());
         } else {
@@ -1014,7 +1018,11 @@ impl WaveApp {
     fn restart(&mut self, cx: &mut Context<Self>) {
         if let Some(program) = self.program.clone() {
             if let Some(source) = self.loaded_source.clone() {
-                self.load_program(&program, &source);
+                if let Err(error) = self.load_program(&program, &source) {
+                    self.set_status(error);
+                    cx.notify();
+                    return;
+                }
                 self.sync_vm_breakpoints(cx);
             }
             self.set_status("CPU reset and program restarted.".to_owned());
@@ -1348,14 +1356,11 @@ fn private_code_end(
     source: &str,
     regions: &[Option<CodeRegion>],
 ) -> u16 {
-    // The pinned assembler emits one 17-word private trampoline per banked target label.
-    let trampoline_count = source_map::labelled_jumps(source, &program.source_map, regions)
+    let has_trampoline = source_map::labelled_jumps(source, &program.source_map, regions)
         .into_iter()
-        .filter(|jump| jump.switches_bank)
-        .map(|jump| jump.target_line)
-        .collect::<BTreeSet<_>>()
-        .len();
-    CODE_START + (program.code.len() - trampoline_count * 17) as u16
+        .any(|jump| jump.switches_bank);
+    let generated_words = if has_trampoline { 9 } else { 0 };
+    CODE_START + (program.code.len() - generated_words) as u16
 }
 
 fn code_address(address: u16, bank: u16) -> CodeAddress {

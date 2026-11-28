@@ -4,6 +4,7 @@ use std::ops::Range;
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct LabelledJump {
     pub(super) source_line: usize,
+    pub(super) source_offset: usize,
     pub(super) target_line: usize,
     pub(super) conditional: bool,
     pub(super) switches_bank: bool,
@@ -28,6 +29,7 @@ pub(super) struct MappedWord {
     pub(super) source: Range<usize>,
     pub(super) source_parts: Vec<Range<usize>>,
     pub(super) dim_link: bool,
+    pub(super) generated: bool,
 }
 
 /// Map only words which were actually written by the loader and have source provenance.
@@ -36,7 +38,7 @@ pub(super) fn loaded_word_map(
     program: &waveasm::AssembledProgram,
     regions: &[Option<CodeRegion>],
     private_code_end: u16,
-) -> Vec<MappedWord> {
+) -> Result<Vec<MappedWord>, String> {
     let mut result = Vec::new();
     let mut digits = Vec::new();
     let mut in_memory = false;
@@ -85,6 +87,7 @@ pub(super) fn loaded_word_map(
             source: word[0]..word[3] + 1,
             source_parts: parts,
             dim_link: false,
+            generated: false,
         });
     }
 
@@ -133,9 +136,106 @@ pub(super) fn loaded_word_map(
                     source: source.clone(),
                     source_parts: vec![source.clone()],
                     dim_link: false,
+                    generated: false,
                 });
             }
         }
+    }
+    let jumps = labelled_jumps(source, &program.source_map, regions)
+        .into_iter()
+        .filter(|jump| jump.switches_bank)
+        .collect::<Vec<_>>();
+    if !jumps.is_empty() {
+        // Give each jump its own line so the assembler exposes its starting address.
+        let mut normalized = String::with_capacity(source.len() + jumps.len());
+        let mut previous = 0;
+        for jump in &jumps {
+            normalized.push_str(&source[previous..jump.source_offset]);
+            normalized.push('\n');
+            previous = jump.source_offset;
+        }
+        normalized.push_str(&source[previous..]);
+        let rebuilt = waveasm::assemble(&normalized)
+            .map_err(|error| format!("Cannot map generated bank jumps: {error}"))?;
+        if rebuilt.code != program.code
+            || rebuilt.banks != program.banks
+            || rebuilt.memory != program.memory
+        {
+            return Err(
+                "Cannot map generated bank jumps: normalized assembly changed the program.".into(),
+            );
+        }
+        let mut generated = BTreeMap::<CodeAddress, Vec<Range<usize>>>::new();
+        let mut jump_sources = BTreeSet::new();
+        for (index, jump) in jumps.iter().enumerate() {
+            let line = jump.source_line + index + 1;
+            let address = *rebuilt
+                .source_map
+                .get(&line)
+                .ok_or_else(|| format!("Cannot map bank jump on line {}.", jump.source_line + 1))?;
+            let region = regions[jump.source_line]
+                .ok_or_else(|| format!("Cannot map bank jump on line {}.", jump.source_line + 1))?;
+            let words = if jump.conditional { 12 } else { 5 };
+            let range = source_line_range(source, jump.source_line)
+                .ok_or_else(|| format!("Cannot map bank jump on line {}.", jump.source_line + 1))?;
+            let code = match region {
+                CodeRegion::Private => &program.code,
+                CodeRegion::Bank(bank) => program.banks.get(&bank).ok_or_else(|| {
+                    format!("Cannot map bank jump on line {}.", jump.source_line + 1)
+                })?,
+            };
+            let base = match region {
+                CodeRegion::Private => super::CODE_START,
+                CodeRegion::Bank(_) => meivm2::MEM_PRIV_NVT_END,
+            };
+            let offset = address.checked_sub(base).ok_or_else(|| {
+                format!(
+                    "Invalid bank jump address on line {}.",
+                    jump.source_line + 1
+                )
+            })? as usize;
+            let entry = offset + if jump.conditional { 7 } else { 0 };
+            if code.get(entry..entry + 2) != Some(&[0xff16, private_code_end])
+                || offset + words > code.len()
+            {
+                return Err(format!(
+                    "Unexpected bank jump layout on line {}.",
+                    jump.source_line + 1
+                ));
+            }
+            for address in address..address + words as u16 {
+                generated
+                    .entry(CodeAddress { region, address })
+                    .or_default()
+                    .push(range.clone());
+            }
+            jump_sources.insert((range.start, range.end));
+        }
+        let shared_sources = jump_sources
+            .into_iter()
+            .map(|(start, end)| start..end)
+            .collect::<Vec<_>>();
+        for address in private_code_end..private_code_end + 9 {
+            generated.insert(
+                CodeAddress {
+                    region: CodeRegion::Private,
+                    address,
+                },
+                shared_sources.clone(),
+            );
+        }
+        result.retain(|word| !generated.contains_key(&word.location));
+        result.extend(
+            generated
+                .into_iter()
+                .map(|(location, source_parts)| MappedWord {
+                    location,
+                    source: source_parts[0].clone(),
+                    source_parts,
+                    dim_link: false,
+                    generated: true,
+                }),
+        );
     }
     let line_starts = std::iter::once(0)
         .chain(source.match_indices('\n').map(|(index, _)| index + 1))
@@ -157,7 +257,7 @@ pub(super) fn loaded_word_map(
         word.dim_link = dimmed;
         previous = Some((word.location, line));
     }
-    result
+    Ok(result)
 }
 
 pub(super) fn source_regions(source: &str) -> Result<Vec<Option<CodeRegion>>, String> {
@@ -266,7 +366,10 @@ pub(super) fn labelled_jumps(
     let mut labels = BTreeMap::new();
     let mut references = Vec::new();
 
-    for (line_number, source_line) in source.lines().enumerate() {
+    let mut line_offset = 0;
+    for (line_number, source_line) in source.split_inclusive('\n').enumerate() {
+        let current_offset = line_offset;
+        line_offset += source_line.len();
         let line = source_line
             .split([';', '#'])
             .next()
@@ -310,11 +413,24 @@ pub(super) fn labelled_jumps(
             statement = label[label_end..].trim_start();
         }
 
-        let parts = statement
-            .split(|character: char| character.is_whitespace() || character == ',')
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>();
-        for (index, instruction) in parts.iter().enumerate() {
+        let mut parts = Vec::new();
+        let mut start = None;
+        for (index, character) in statement.char_indices() {
+            if character.is_whitespace() || character == ',' || character == ':' {
+                if let Some(begin) = start.take() {
+                    parts.push((begin, &statement[begin..index]));
+                }
+                if character == ':' {
+                    start = Some(index);
+                }
+            } else if start.is_none() {
+                start = Some(index);
+            }
+        }
+        if let Some(begin) = start {
+            parts.push((begin, &statement[begin..]));
+        }
+        for (index, &(offset, instruction)) in parts.iter().enumerate() {
             let (conditional, target_offset) = match instruction.to_ascii_lowercase().as_str() {
                 "jmp" | "jump" => (false, 1),
                 "je" | "jeq" | "jc" | "jcp" | "jne" | "jnc" | "jcc" => (true, 2),
@@ -322,22 +438,29 @@ pub(super) fn labelled_jumps(
             };
             if let Some(label) = parts
                 .get(index + target_offset)
-                .and_then(|target| target.strip_prefix(':'))
+                .and_then(|(_, target)| target.strip_prefix(':'))
             {
-                references.push((line_number, label.to_owned(), conditional));
+                let statement_offset = statement.as_ptr() as usize - source_line.as_ptr() as usize;
+                references.push((
+                    line_number,
+                    current_offset + statement_offset + offset,
+                    label.to_owned(),
+                    conditional,
+                ));
             }
         }
     }
 
     let mut jumps = references
         .into_iter()
-        .filter_map(|(source_line, target_label, conditional)| {
+        .filter_map(|(source_line, source_offset, target_label, conditional)| {
             source_map.get(&source_line)?;
             let target_line = *labels.get(&target_label)?;
             let source_region = regions.get(source_line).copied().flatten()?;
             let target_region = regions.get(target_line).copied().flatten()?;
             Some(LabelledJump {
                 source_line,
+                source_offset,
                 target_line,
                 conditional,
                 switches_bank: matches!(target_region, CodeRegion::Bank(_))

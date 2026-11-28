@@ -23,8 +23,14 @@ const ROW_WIDTH: f32 = ADDRESS_WIDTH + 4. * WORD_WIDTH;
 struct PaintedWord {
     value: Option<u16>,
     selected: bool,
-    link: Option<bool>,
+    link: Option<MemoryLink>,
     info: Option<memory::WordInfo>,
+}
+
+#[derive(Clone, Copy)]
+enum MemoryLink {
+    Mapped { dim: bool },
+    Generated,
 }
 
 struct PaintedRow {
@@ -126,7 +132,18 @@ pub(super) fn render(
     );
     let current = app.memory_source_current;
     let tooltip = app.memory_view.hovered.and_then(|address| {
-        let info = memory::word_info(&app.vm, address)?;
+        let generated = current
+            && app
+                .loaded_word_map
+                .binary_search_by_key(&location(address, bank), |word| word.location)
+                .ok()
+                .is_some_and(|index| app.loaded_word_map[index].generated);
+        let text = if generated {
+            "Generated code for the banked jump trampoline.".to_owned()
+        } else {
+            let info = memory::word_info(&app.vm, address)?;
+            format!("{}: {}", info.name, info.description)
+        };
         let row = row_index(app, address)?;
         let offset = usize::from(address % 4);
         let group = grouping(&app.vm, address & !3);
@@ -147,13 +164,7 @@ pub(super) fn render(
         } else {
             (cell_top - 60.).max(0.)
         };
-        Some((
-            address,
-            left,
-            top,
-            width,
-            format!("{}: {}", info.name, info.description),
-        ))
+        Some((address, left, top, width, text))
     });
     let palette = *palette;
     let entity = cx.entity();
@@ -275,7 +286,14 @@ pub(super) fn render(
                                                     word.location
                                                 })
                                                 .ok()
-                                                .map(|index| app.loaded_word_map[index].dim_link)
+                                                .map(|index| {
+                                                    let word = &app.loaded_word_map[index];
+                                                    if word.generated {
+                                                        MemoryLink::Generated
+                                                    } else {
+                                                        MemoryLink::Mapped { dim: word.dim_link }
+                                                    }
+                                                })
                                         } else {
                                             None
                                         };
@@ -478,16 +496,14 @@ fn paint_text(text: String, origin: Point<Pixels>, color: Hsla, window: &mut Win
     }
 }
 
-fn underline_color(selected: bool, link: Option<bool>, palette: &Palette) -> Option<Hsla> {
+fn underline_color(selected: bool, link: Option<MemoryLink>, palette: &Palette) -> Option<Hsla> {
     if selected {
         Some(palette.accent_foreground)
     } else {
-        link.map(|dim| {
-            if dim {
-                palette.memory_mapping.alpha(0.4)
-            } else {
-                palette.memory_mapping.alpha(0.6)
-            }
+        link.map(|link| match link {
+            MemoryLink::Generated => palette.memory_generated.alpha(0.5),
+            MemoryLink::Mapped { dim: true } => palette.memory_mapping.alpha(0.4),
+            MemoryLink::Mapped { dim: false } => palette.memory_mapping.alpha(0.6),
         })
     }
 }
@@ -566,14 +582,23 @@ mod tests {
 
             assert_eq!(underline_color(false, None, &palette), None);
             assert_eq!(
-                underline_color(false, Some(false), &palette),
+                underline_color(false, Some(MemoryLink::Mapped { dim: false }), &palette),
                 Some(blue.alpha(0.6))
             );
             assert_eq!(
-                underline_color(false, Some(true), &palette),
+                underline_color(false, Some(MemoryLink::Mapped { dim: true }), &palette),
                 Some(blue.alpha(0.4))
             );
-            for link in [None, Some(false), Some(true)] {
+            assert_eq!(
+                underline_color(false, Some(MemoryLink::Generated), &palette),
+                Some(palette.memory_generated.alpha(0.5))
+            );
+            for link in [
+                None,
+                Some(MemoryLink::Mapped { dim: false }),
+                Some(MemoryLink::Mapped { dim: true }),
+                Some(MemoryLink::Generated),
+            ] {
                 assert_eq!(
                     underline_color(true, link, &palette),
                     Some(palette.accent_foreground)

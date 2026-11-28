@@ -1755,7 +1755,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5763,7 +5763,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6291,7 +6291,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7119,7 +7119,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7929,8 +7929,8 @@ dependencies = [
 
 [[package]]
 name = "waveasm"
-version = "0.4.0"
-source = "git+https://github.com/zeb-hicks/wave2_assembler?rev=4dad111a80173fe06ee2f817532bd84374c00998#4dad111a80173fe06ee2f817532bd84374c00998"
+version = "0.4.2"
+source = "git+https://github.com/zeb-hicks/wave2_assembler?rev=d874e3174d549c6d17316b292c78e4cc6236fde3#d874e3174d549c6d17316b292c78e4cc6236fde3"
 dependencies = [
  "clap",
  "clap-stdin",
