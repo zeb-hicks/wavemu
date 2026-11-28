@@ -162,7 +162,7 @@ fn skip_delay_handles_a_maximum_sleep_instruction_delay(cx: &mut gpui_kit::TestA
 fn preview_users_load_and_run_the_boid_program() {
     let mut vm = SimulationVM::new();
     populate_preview_users(&mut vm);
-    let program = assemble(include_str!("../../examples/boids.w2s")).unwrap();
+    let program = assemble(BOIDS_SAMPLE).unwrap();
 
     for user_id in 1..=RANDOM_USER_COUNT {
         let user = vm
@@ -2169,4 +2169,120 @@ fn pending_layout_is_flushed_on_shutdown(cx: &mut gpui_kit::TestAppContext) {
     assert!(layout::read(&file).unwrap().is_some());
     std::fs::remove_file(file).unwrap();
     std::fs::remove_dir(path).unwrap();
+}
+
+const FLOCKING_SAMPLE: &str = include_str!("../../examples/flocking.w2s");
+
+#[test]
+fn flocking_example_pages_phases_into_banks() {
+    let program = assemble(FLOCKING_SAMPLE).unwrap();
+    validate_program(&program).unwrap();
+    assert_eq!(
+        program.banks.keys().copied().collect::<Vec<_>>(),
+        [0x0011, 0x0012, 0x0013]
+    );
+    let banked_words: usize = program.banks.values().map(Vec::len).sum();
+    assert!(program.code.len() + banked_words > usize::from(MEM_PRIV_NVT_END - CODE_START));
+}
+
+#[test]
+fn flocking_example_aligns_a_flock_with_forward_thrust_only() {
+    use meivm2::vectormath::Point2;
+
+    const SHIPS: u64 = 8;
+    let program = assemble(FLOCKING_SAMPLE).unwrap();
+    let mut vm = SimulationVM::new();
+    let mut state = 7_u64;
+    let mut random = move || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 33) as f32 / (1_u64 << 31) as f32
+    };
+    for id in 1..=SHIPS {
+        let ship = vm.make_user(id);
+        ship.eid = 0x100 + id as u32;
+        ship.ship.phy.pos = Point2::new(700. + random() * 500., 300. + random() * 300.);
+        let angle = random() * std::f32::consts::TAU;
+        let speed = 10. + random() * 60.;
+        ship.ship.phy.vel = Point2::new(angle.cos() * speed, angle.sin() * speed);
+        ship.ship.phy.heading = random();
+        ship.ship.phy.spin = random() * 4. - 2.;
+        load_program_into_user(&mut vm, id, &program).unwrap();
+        vm.user_run(id);
+    }
+
+    let polarization = |vm: &SimulationVM| {
+        let (x, y) = (1..=SHIPS)
+            .map(|id| vm.find_user(id).unwrap().ship.phy.vel)
+            .fold((0., 0.), |(x, y), vel| {
+                let length = vel.length().max(f32::EPSILON);
+                (x + vel.x / length, y + vel.y / length)
+            });
+        (x * x + y * y).sqrt() / SHIPS as f32
+    };
+
+    let initial_polarization = polarization(&vm);
+    let mut queried_contacts = std::collections::BTreeSet::new();
+    // About 160 VM cycles per physics step, the default ratio of the app.
+    for _ in 0..4500 {
+        vm.tick(160);
+        for id in 1..=SHIPS {
+            let ship = vm.find_user(id).unwrap();
+            assert_eq!(
+                ship.ship.flight.req_vel_x, 0,
+                "ship {id} used a side thruster"
+            );
+            assert!(
+                matches!(ship.ship.flight.engine, 0 | 0x32),
+                "ship {id} engines"
+            );
+            if ship.ship.nav.target_select == 3 && ship.ship.nav.target_id_1 == 1 {
+                queried_contacts.insert((
+                    u32::from(ship.ship.nav.target_id_3) << 16
+                        | u32::from(ship.ship.nav.target_id_2),
+                    id,
+                ));
+            }
+        }
+    }
+
+    assert!(queried_contacts.iter().all(|(eid, id)| {
+        (0x101..=0x100 + SHIPS as u32).contains(eid) && *eid != 0x100 + *id as u32
+    }));
+    assert!(queried_contacts.len() > SHIPS as usize);
+    assert!(polarization(&vm) > 0.85, "initial {initial_polarization}");
+    let mean_speed = (1..=SHIPS)
+        .map(|id| vm.find_user(id).unwrap().ship.phy.vel.length())
+        .sum::<f32>()
+        / SHIPS as f32;
+    assert!(
+        (15.0..32.0).contains(&mean_speed),
+        "mean speed {mean_speed}"
+    );
+}
+
+#[gpui_kit::test]
+fn flocking_example_loads_with_source_mapping(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        install_theme(cx);
+    });
+    let (app, cx) = cx.add_window_view(WaveApp::new);
+    let program = assemble(FLOCKING_SAMPLE).unwrap();
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.editor.update(cx, |editor, cx| {
+                editor.set_value(FLOCKING_SAMPLE, window, cx)
+            });
+            app.load_program(&program, FLOCKING_SAMPLE).unwrap();
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    app.read_with(cx, |app, _| {
+        let user = app.vm.find_user(USER_ID).unwrap();
+        assert_eq!(user.mem_blocks.len(), 4);
+        assert_eq!(user.proc.ins_ptr.x, CODE_START);
+    });
 }

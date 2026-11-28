@@ -1,0 +1,13 @@
+.code ;0x0040
+set r0, $39c
+set r1, $000f
+set r2, $200
+:loop
+mov [r0], r1
+rol.w r1, 1
+slp.w r2
+jmp :loop
+; mov r0, [c0.x]
+; notdst r0
+; mov [c0.x], r0
+; wmov ri, c0.y

@@ -41,8 +41,8 @@ struct StatusEntry {
     message: String,
 }
 
-const SAMPLE: &str = include_str!("../examples/banks.w2s");
-const BOIDS_SAMPLE: &str = include_str!("../examples/boids.w2s");
+const SAMPLE: &str = include_str!("../examples/sample.w2s");
+const BOIDS_SAMPLE: &str = include_str!("../examples/flash.w2s");
 const USER_ID: u64 = 0;
 const CODE_START: u16 = 0x0040;
 const DEFAULT_TICK_RATE: u32 = 10_000;
@@ -55,7 +55,7 @@ const OVERLAY_SPRING_DAMPING: f32 = 64.;
 const MAX_OVERLAY_SPRING_ACCELERATION: f32 = 8192.;
 const MAX_OVERLAY_SPRING_STEP: f32 = 0.15;
 const MAX_OVERLAY_SPRING_SUBSTEP: f32 = 1. / 120.;
-const RANDOM_USER_COUNT: u64 = 64;
+const RANDOM_USER_COUNT: u64 = 12;
 const RUN_UPDATE_INTERVAL: Duration = Duration::from_millis(16);
 const AUTO_COMPILE_DEBOUNCE: Duration = Duration::from_millis(500);
 const JUMP_LANE_SPACING: f32 = 8.;

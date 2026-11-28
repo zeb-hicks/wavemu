@@ -1,0 +1,430 @@
+; Boid flocking with radar contacts, NAV queries and forward-only thrust.
+;
+; Every frame the ship
+;   1. SENSE - visits the six nearest radar contacts, hands each signature to the
+;              NAV module and accumulates relative position, relative velocity and
+;              a separation push (bank 1)
+;   2. THINK - turns the sums into one desired velocity change and converts it to
+;              an absolute heading plus a burn size (bank 2)
+;   3. ACT   - rotates, waits for the heading to settle, then burns the main
+;              engine until the requested velocity change has been delivered
+;              (bank 3)
+; The private region only holds the boot stub and the bank-jump trampoline that
+; the assembler appends. Each phase is paged in by jumping to a label in its bank.
+;
+; Flocking rules (vectors are in the ship frame, +y is the nose, velocities 8.8 px/s):
+;   cohesion    - mean offset to the contacts, as 1/32 px/s per pixel
+;   alignment   - half of the mean relative velocity of the contacts
+;   separation  - contacts closer than 56 px push away by (56 - distance) / 4 px/s
+;   speed       - steers the speed (not the direction) towards 24 px/s along
+;                 the current velocity, so a flock neither stalls nor runs away
+;                 while its heading is left to emerge from the other rules
+; The four terms are summed into one desired velocity change per frame.
+;
+; Thrust strategy: only the main engine is enabled (EEN = $32, gyro in absolute
+; heading mode). Side and reverse thrusters are far weaker than the main engine, so
+; the program never uses them. To change velocity it points the nose along the
+; desired velocity change, waits until the gyro has settled, and only then burns.
+; Braking is done by turning around. The burn asks for three times the wanted
+; velocity change, then stops waiting once the change has been delivered, so the
+; slow tail of the engine's proportional controller never delays the next frame.
+;
+; Timing: NAV and the radar are refreshed once per physics step. After a target is
+; written the program polls NAV until the data changes (it first selects the
+; unsimulated "beacon" target, which clears the NAV outputs, so stale data from the
+; previous contact is never mistaken for new data). The polls are bounded so a
+; contact that drops out of the radar list cannot hang the ship. Because the
+; program polls instead of counting cycles it works across a wide range of VM
+; clock rates, but it assumes tens of VM ticks per physics step. The ship must
+; keep a steady heading while sampling so all contacts share one frame; the
+; settle wait before every burn provides that.
+;
+; Constants are held in the constant registers (loaded from the .memory section),
+; which keeps address lists and masks available as one-word operands:
+;   c1  NAV gather list [rel x, rel y, rel vx, rel vy]; c1.x is also the NRD pair
+;   c2  [NAV target select, first radar contact, signature selector 3, 1]
+;   c3  flight scatter list [RH, EEN, RRVx, RRVy]
+;   c4  flight gather list [CRVx, CRVy, CAH, radar contact count]
+;   c5  sign bit, c6 heading mask
+;   c7  [end of radar contacts, EEN value, 0, "no thrust" velocity request]
+;
+; Register use between phases:
+;   SENSE -> THINK   r1 sums of [dx, dy, dvx, dvy]   r2 separation sum   r5.x contacts
+;   THINK -> ACT     r4 [heading, burn, ...]
+
+.memory
+0000 0000 0000 0000   ; c0
+03d0 03d1 03d4 03d5   ; c1
+03cc 03a8 0003 0001   ; c2
+038c 0394 0384 0385   ; c3
+0388 0389 0390 03a7   ; c4
+8000 8000 8000 8000   ; c5
+7fff 7fff 7fff 7fff   ; c6
+03c0 0032 0000 8000   ; c7
+
+.code
+:BOOT
+  ; Start by holding the current heading with no burn; ACT also stops any spin.
+  mov r0, [c4.xyzw]
+  zero r4
+  wmov r4, r0.z
+  jmp :ACT
+
+; ---------------------------------------------------------------------------
+; SENSE
+; ---------------------------------------------------------------------------
+.bank 1
+:SENSE
+  zero r1                    ; sum of [dx, dy, dvx, dvy]
+  zero r2                    ; sum of separation pushes
+  zero r5                    ; contacts that returned data
+
+  wmov r4, c2.y              ; r4.x walks the six radar entries
+:CONTACT
+  mov r3, r4
+  eq.w r3, r3, c7
+  jne r3, :SENSE_DONE        ; all six entries visited
+  mov r0, [r4.x+]            ; r0 = [distance, 1, eid low, eid high]
+  wmov r3, r0.y
+  ne.w r3, r3, c0
+  jeq r3, :SENSE_DONE        ; entries are sorted by distance; empty means done
+
+  ; Drop the previous target so its data cannot be mistaken for the new one.
+  wmov r3, c2.w
+  mov [c2.x], r3.x
+  set r6, $0100              ; poll budget
+:CLEAR_WAIT
+  mov r3, [c1.x]             ; [NRDx, NRDy, 0, 0]
+  ne.w r3, r3, c0
+  hadd r3, r3
+  ne.w r3, r3, c0            ; r3.x set while any distance is non-zero
+  jeq r3, :TARGET
+  wsub r6, c2.w
+  mov r3, r6
+  ne.w r3, r3, c0
+  jne r3, :CLEAR_WAIT
+
+:TARGET
+  mov r3, r0                 ; [3, 1, eid low, eid high] selects the signature
+  wmov r3, c2.z
+  mov [c2.x], r3
+  set r6, $0100
+:TARGET_WAIT
+  mov r3, [c1.x]
+  ne.w r3, r3, c0
+  hadd r3, r3
+  ne.w r3, r3, c0            ; r3.x set once NAV has data for the contact
+  jne r3, :TARGET_READY
+  wsub r6, c2.w
+  mov r3, r6
+  ne.w r3, r3, c0
+  jne r3, :TARGET_WAIT       ; budget used up leaves r3.x clear: contact skipped
+
+:TARGET_READY
+  wsub r5, r3.x              ; count the contact (mask is -1)
+  mov r3, [c1.xyzw]          ; r3 = [dx, dy, dvx, dvy]
+  adds.w r1, r1, r3
+
+  ; Separation: push away from the contact by (56/d - 1) * 256 * [dx, dy].
+  ; The push is limited to contacts closer than 56 px and its length is
+  ; (56 - d) * 256, so it grows linearly as a contact gets closer.
+  wmov r6, r0.x              ; distance from the radar
+  set r0, $3800              ; 56 * 256
+  div r6, r0
+  set r0, $0100
+  sub.w r6, r6, r0
+  mov r0, r6
+  asr.w r0, 15
+  nsad r6, r0                ; clamp negative weights (d > 56) to zero
+  swi r6.xxxx
+  mlo r6, r3
+  subs.w r2, r2, r6
+  jmp :CONTACT
+
+:SENSE_DONE
+  jmp :THINK
+
+; ---------------------------------------------------------------------------
+; THINK
+; ---------------------------------------------------------------------------
+.bank 2
+:THINK
+  ; Means: sums times 1/n. The sums are offset by $8000 so the unsigned MultHi
+  ; works on signed data, and the bias is removed afterwards.
+  set r6, :RECIP
+  wadd r6, r5.x
+  mov r6.x, [r6.x]
+  swi r6.xxxx
+  xor r1, c5
+  mhi r1, r6
+  mov r0, c5
+  mhi r0, r6
+  sub.w r1, r1, r0           ; r1 = [mean dx, mean dy, mean dvx, mean dvy]
+
+  ; Cohesion (offset * 8) plus alignment (velocity / 2), then separation / 4.
+  set4 r0, $0003, $0003, $0000, $0000
+  lsl.w r1, r0
+  set4 r0, $0000, $0000, $0001, $0001
+  asr.w r1, r0
+  mov r0, r1
+  swi r0.zwxy
+  adds.w r1, r1, r0
+  asr.w r2, 2
+  adds.w r1, r1, r2
+
+  ; Target speed: 24 px/s, whatever the direction. The own velocity is pushed along
+  ; itself by half of (24 / speed - 1), so a ship that is too slow speeds up and one
+  ; that is too fast slows down while the flock stays free to choose its heading.
+  ; Speed is approximated by max + 3/8 min and the ratio is clamped to [0.5, 3].
+  mov r0, [c4.xyzw]
+  mov r2, r0
+  asr.w r2, 15               ; r2 = sign masks of [vx, vy]
+  xor r0, r2
+  sub.w r0, r0, r2           ; |v|
+  mov r3, r0
+  swi r3.yxzw
+  mov r5, r3
+  lt.w r5, r0, r5
+  mov r6, r3
+  sub.w r6, r6, r0
+  and r6, r5
+  add.w r6, r6, r0           ; r6 = max
+  add.w r3, r3, r0
+  sub.w r3, r3, r6           ; r3 = min
+  mov r5, r3
+  lsr.w r5, 2
+  lsr.w r3, 3
+  add.w r5, r5, r3
+  add.w r5, r5, r6           ; r5 = speed estimate
+  lsr.w r5, 6
+  set4 r6, $6000, $6000, $6000, $6000
+  div r5, r6                 ; r5 = 24 px/s over speed, as 8.8
+  set r3, $0300
+  mov r6, r5
+  sub.w r6, r6, r3
+  mov r4, r3
+  gt.w r4, r5, r4
+  and r6, r4
+  sub.w r5, r5, r6           ; at most 3.0
+  set r3, $0080
+  mov r6, r5
+  sub.w r6, r6, r3
+  mov r4, r3
+  lt.w r4, r5, r4
+  and r6, r4
+  sub.w r5, r5, r6           ; at least 0.5
+  set r3, $0100
+  sub.w r5, r5, r3           ; signed gain minus one
+  mov r3, r5
+  asr.w r3, 15
+  swi r3.xxxx
+  swi r5.xxxx
+  xor r5, r3
+  sub.w r5, r5, r3           ; |gain|
+  xor r2, r3                 ; sign of |v| * gain
+  lsl.w r0, 1
+  lsl.w r5, 6
+  mhi r0, r5
+  xor r0, r2
+  sub.w r0, r0, r2
+  adds.w r1, r1, r0          ; r1.xy = desired velocity change
+
+  ; Components, signs and the larger/smaller component of the change.
+  mov r0, r1
+  asr.w r0, 15
+  mov r5, r0                 ; r5 = sign masks of [dx, dy]
+  mov r3, r1
+  xor r3, r0
+  sub.w r3, r3, r0           ; r3 = [|dx|, |dy|]
+  mov r6, r3
+  swi r6.yxzw
+  mov r2, r6
+  lt.w r2, r3, r2            ; r2.x set when |dx| < |dy|
+  mov r0, r6
+  sub.w r0, r0, r3
+  and r0, r2
+  add.w r0, r0, r3           ; r0 = max
+  add.w r6, r6, r3
+  sub.w r6, r6, r0           ; r6 = min
+
+  ; Burn size: max + 3/8 min, limited to 10 px/s per frame.
+  mov r4, r6
+  lsr.w r4, 2
+  mov r3, r6
+  lsr.w r3, 3
+  add.w r4, r4, r3
+  add.w r4, r4, r0
+  set r1, $0a00
+  mov r3, r4
+  sub.w r3, r3, r1
+  gt.w r1, r4, r1
+  and r3, r1
+  sub.w r4, r4, r3
+  swi r4.xxxx
+
+  set r3, $0180              ; below 1.5 px/s there is nothing worth turning for
+  lt.w r3, r4, r3
+  jne r3, :HOLD
+
+  ; Heading of the change relative to the nose: the angle of the smaller over the
+  ; larger component from a table, then folded into the right octant. Both
+  ; components are first shifted below 256 so the ratio fits in 8.8.
+:NORM
+  set r3, $0100
+  ge.w r3, r0, r3
+  jeq r3, :NORMED
+  lsr.w r0, 1
+  lsr.w r6, 1
+  jmp :NORM
+
+:NORMED
+  lsl.w r6, 8
+  div r0, r6                 ; r0 = min / max in 1/256
+  set r3, $0004
+  add.w r0, r0, r3
+  lsr.w r0, 3                ; table index, rounded to 1/32
+  set r6, :ATAN
+  wadd r6, r0.x
+  mov r6.x, [r6.x]           ; r6.x = angle from the larger axis, 0..$1000
+
+  set r3, $2000              ; |dx| >= |dy|: angle from the nose is $2000 - angle
+  sub.w r3, r3, r6
+  mov r0, r6
+  sub.w r0, r0, r3
+  and r0, r2
+  add.w r3, r3, r0           ; |dx| < |dy|: keep the angle as it is
+
+  mov r0, r5                 ; dy < 0: mirror about the beam, $4000 - angle
+  swi r0.yyyy
+  mov r6, r3
+  add.w r6, r6, r3
+  set r2, $4000
+  sub.w r2, r2, r6
+  and r2, r0
+  add.w r3, r3, r2
+
+  mov r0, r5                 ; dx < 0: negate
+  swi r0.xxxx
+  xor r3, r0
+  sub.w r3, r3, r0
+  and r3, c6
+
+  mov r0, [c4.xyzw]          ; absolute heading = compass + relative heading
+  wadd r3, r0.z
+  and r3, c6
+  mov r4.x, r3.x             ; r4 = [heading, burn, ...]
+  jmp :ACT
+
+:HOLD
+  mov r0, [c4.xyzw]
+  zero r4
+  wmov r4, r0.z              ; keep the heading, burn nothing
+  jmp :ACT
+
+; Table of 65536 / n, n = 0..6.
+:RECIP
+!0000
+!ffff
+!8000
+!5555
+!4000
+!3333
+!2aab
+
+; Table of atan(i / 32) in heading units ($8000 is a full turn), i = 0..32.
+:ATAN
+!0000
+!00a3
+!0146
+!01e7
+!0289
+!0328
+!03c7
+!0463
+!04fe
+!0596
+!062c
+!06bf
+!074f
+!07dc
+!0867
+!08ee
+!0972
+!09f3
+!0a70
+!0aea
+!0b61
+!0bd5
+!0c45
+!0cb2
+!0d1c
+!0d83
+!0de6
+!0e47
+!0ea5
+!0f00
+!0f58
+!0fad
+!1000
+
+; ---------------------------------------------------------------------------
+; ACT
+; ---------------------------------------------------------------------------
+.bank 3
+:ACT
+  mov r0, c7                 ; [., EEN: gyro absolute + main engine, 0, no thrust]
+  mov r0.x, r4.x
+  mov [c3.xyzw], r0          ; new heading, side thrusters stay off
+  set r6, $4000              ; settle budget
+:SETTLE
+  mov r0, [c4.xyzw]
+  wmov r3, r0.z
+  wsub r3, r4.x
+  and r3, c6                 ; compass - heading
+  set r0, $0100
+  add.w r3, r3, r0
+  and r3, c6
+  set r0, $0200
+  lt.w r0, r3, r0            ; within about 2.8 degrees either way
+  jne r0, :SETTLED
+  wsub r6, c2.w
+  mov r3, r6
+  ne.w r3, r3, c0
+  jne r3, :SETTLE
+
+:SETTLED
+  ; Target = forward speed + burn. Ask for three times the burn so the engine
+  ; runs at full power, and stop once the target is nearly reached.
+  mov r0, [c4.xyzw]
+  adds.w r0, r0, r4
+  swi r0.yyyy
+  mov r4.z, r0.z             ; r4.z = target forward speed
+  mov r3, r4
+  swi r3.yyyy
+  adds.w r0, r0, r3
+  adds.w r0, r0, r3
+  set r3, $0385
+  mov [r3.x], r0.x
+  set r6, $4000
+:BURN
+  mov r3, [c4.xyzw]
+  swi r3.yyyy
+  mov r0, r4
+  swi r0.zzzz
+  sub.w r0, r0, r3           ; target - forward speed
+  set r3, $0081
+  sub.w r0, r0, r3           ; positive while more than 0.5 px/s are missing
+  set r3, $7f00
+  lt.w r3, r0, r3
+  jeq r3, :BURNED
+  wsub r6, c2.w
+  mov r3, r6
+  ne.w r3, r3, c0
+  jne r3, :BURN
+
+:BURNED
+  mov r0, r4
+  swi r0.zzzz
+  set r3, $0385
+  mov [r3.x], r0.x           ; hold the target, then sample the next frame
+  jmp :SENSE
