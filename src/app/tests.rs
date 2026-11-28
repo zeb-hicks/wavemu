@@ -1379,7 +1379,6 @@ fn memory_bank_controls_do_not_change_the_vm_bank(cx: &mut gpui_kit::TestAppCont
     });
     let (app, cx) = cx.add_window_view(WaveApp::new);
     let program = assemble(".code\nhalt\n.bank 0\nset r0, $1234\nhalt\n").unwrap();
-    let first_word = program.banks[&(MEM_BLOCK_START as u16)][0];
     cx.update(|window, cx| {
         app.update(cx, |app, cx| {
             load_program_into_user(&mut app.vm, USER_ID, &program).unwrap();
@@ -1392,20 +1391,15 @@ fn memory_bank_controls_do_not_change_the_vm_bank(cx: &mut gpui_kit::TestAppCont
     });
     app.read_with(cx, |app, _| {
         assert_eq!(app.vm.find_user(USER_ID).unwrap().proc.bank1_select, 0);
-        assert_eq!(app.memory_view.bank(0), MEM_BLOCK_START as u16);
-        assert!(
-            app.memory_view
-                .painted_words
-                .borrow()
-                .contains(&(0x0100, Some(first_word)))
-        );
+        assert_eq!(app.memory_view.bank_override, None);
+        assert_eq!(app.memory_view.bank(0), 0);
     });
     let next = cx.debug_bounds("memory-bank-next").unwrap().center();
     cx.simulate_mouse_down(next, MouseButton::Left, Modifiers::none());
     cx.simulate_mouse_up(next, MouseButton::Left, Modifiers::none());
     cx.update(|window, cx| window.draw(cx).clear(cx));
     app.read_with(cx, |app, _| {
-        assert_eq!(app.memory_view.bank_override, Some(0x11));
+        assert_eq!(app.memory_view.bank_override, Some(MEM_BLOCK_START as u16));
         assert_eq!(app.vm.find_user(USER_ID).unwrap().proc.bank1_select, 0);
     });
     let follow = cx.debug_bounds("memory-bank-follow").unwrap().center();

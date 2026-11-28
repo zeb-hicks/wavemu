@@ -43,7 +43,7 @@ impl Default for MemoryView {
         Self {
             scroll: ScrollHandle::new(),
             expanded: [true, true, true, false, false, false, false],
-            bank_override: Some(MEM_BLOCK_START as u16),
+            bank_override: None,
             selected: Vec::new(),
             pending_reveal: None,
             hovered: None,
@@ -339,6 +339,14 @@ mod tests {
             dim_link: false,
             generated: false,
         }
+    }
+
+    #[test]
+    fn default_view_follows_the_active_bank() {
+        let view = MemoryView::default();
+        assert_eq!(view.bank_override, None);
+        assert_eq!(view.bank(0), 0);
+        assert_eq!(view.bank(0x12), 0x12);
     }
 
     #[test]
