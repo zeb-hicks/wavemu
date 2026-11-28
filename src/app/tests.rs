@@ -842,6 +842,9 @@ fn memory_reveal_expands_sections_and_selects_the_correct_bank() {
     assert_eq!(view.bank(0x10), 0x11);
     assert_eq!(view.pending_reveal, Some(0x100));
     assert_eq!(view.selected, vec![target]);
+    let mut vm = SimulationVM::new();
+    vm.make_user(USER_ID);
+    view.update_rows(&vm, &[]);
     assert!(view.rows().contains(&memory::Row::Words(0x100)));
 }
 
@@ -855,6 +858,9 @@ fn memory_table_virtualizes_and_scrolls_to_the_last_row(cx: &mut gpui_kit::TestA
     cx.update(|window, cx| {
         app.update(cx, |app, cx| {
             app.memory_view.expanded.fill(true);
+            let user = app.vm.find_user_mut(USER_ID).unwrap();
+            user.proc.bank1_select = MEM_BLOCK_START as u16;
+            user.write_priv(0, 0x2fc, 1);
             app.workspace.show(ui::DockView::Memory, window, cx)
         });
         window.draw(cx).clear(cx);
@@ -870,7 +876,7 @@ fn memory_table_virtualizes_and_scrolls_to_the_last_row(cx: &mut gpui_kit::TestA
             painted.len() < 4 * (scroll.bounds().size.height / px(memory::ROW_HEIGHT)) as usize + 8
         );
     });
-    assert!(scroll.max_offset().y > px(70_000.));
+    assert!(scroll.max_offset().y > px(1_000.));
     scroll.set_offset(gpui_kit::point(px(0.), -scroll.max_offset().y));
     cx.update(|window, cx| {
         window.refresh();
@@ -897,6 +903,47 @@ fn memory_table_virtualizes_and_scrolls_to_the_last_row(cx: &mut gpui_kit::TestA
         window.draw(cx).clear(cx);
     });
     assert!(scroll.offset().y >= -scroll.max_offset().y);
+}
+
+#[gpui_kit::test]
+fn memory_view_elides_unavailable_sections(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        install_theme(cx);
+    });
+    let (app, cx) = cx.add_window_view(WaveApp::new);
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.memory_view.expanded = [false, false, false, false, true, true, false];
+            app.workspace.show(ui::DockView::Memory, window, cx);
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    app.read_with(cx, |app, _| {
+        let rows = app.memory_view.rows();
+        let index = rows
+            .iter()
+            .position(|row| *row == memory::Row::Header(4))
+            .unwrap();
+        assert_eq!(
+            &rows[index..index + 8],
+            &[
+                memory::Row::Header(4),
+                memory::Row::Words(0x400),
+                memory::Row::Ellipsis(0x404, 0x7fc),
+                memory::Row::Words(0x7fc),
+                memory::Row::Header(5),
+                memory::Row::Words(0x800),
+                memory::Row::Ellipsis(0x804, 0xffc),
+                memory::Row::Words(0xffc),
+            ]
+        );
+        let painted = app.memory_view.painted_words.borrow();
+        assert!(painted.contains(&(0x400, None)));
+        assert!(painted.contains(&(0x7ff, None)));
+        assert!(!painted.iter().any(|(address, _)| *address == 0x404));
+    });
 }
 
 #[gpui_kit::test]
@@ -953,6 +1000,103 @@ fn memory_paints_latest_vm_value_on_the_next_update(cx: &mut gpui_kit::TestAppCo
     });
     app.read_with(cx, |app, _| {
         assert!(app.memory_view.painted_words.borrow().is_empty());
+    });
+}
+
+#[gpui_kit::test]
+fn memory_scroll_anchors_visible_row_when_trailing_zeros_change(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        install_theme(cx);
+    });
+    let (app, cx) = cx.add_window_view(WaveApp::new);
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.memory_view.expanded = [false, true, true, false, false, false, false];
+            let user = app.vm.find_user_mut(USER_ID).unwrap();
+            user.proc.bank1_select = MEM_BLOCK_START as u16;
+            user.write_priv(0, 0x40, 1);
+            user.write_priv(0, 0x2fc, 1);
+            app.workspace.show(ui::DockView::Memory, window, cx);
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    let (scroll, old_index) = app.read_with(cx, |app, _| {
+        let rows = app.memory_view.rows();
+        let index = rows
+            .iter()
+            .position(|row| *row == memory::Row::Words(0x200))
+            .unwrap();
+        (app.memory_view.scroll.clone(), index)
+    });
+    scroll.set_offset(gpui_kit::point(
+        px(0.),
+        -px(old_index as f32 * memory::ROW_HEIGHT + 7.),
+    ));
+    cx.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+        app.update(cx, |app, cx| {
+            app.vm
+                .find_user_mut(USER_ID)
+                .unwrap()
+                .write_priv(0, 0xc0, 1);
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    app.read_with(cx, |app, _| {
+        let rows = app.memory_view.rows();
+        let new_index = rows
+            .iter()
+            .position(|row| *row == memory::Row::Words(0x200))
+            .unwrap();
+        assert!(new_index > old_index);
+        assert_eq!(
+            scroll.offset().y,
+            -px(new_index as f32 * memory::ROW_HEIGHT + 7.)
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn source_navigation_reveals_mapped_zero_rows(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        install_theme(cx);
+    });
+    let (app, cx) = cx.add_window_view(WaveApp::new);
+    let source = ".memory\n0000 0000 0000 0000\n0000 0000 0000 0000\n0000 0000 0000 0000\n0000 0000 0000 0000\n0000 ; target\n.code\nhalt\n";
+    let program = assemble(source).unwrap();
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.editor
+                .update(cx, |editor, cx| editor.set_value(source, window, cx));
+            app.load_program(&program, source).unwrap();
+            let offset = source.find("0000 ; target").unwrap();
+            app.editor.update(cx, |editor, cx| {
+                editor.set_selected_range(offset..offset, cx)
+            });
+            app.navigate_from_code(offset, window, cx);
+        });
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+    });
+    app.read_with(cx, |app, _| {
+        let rows = app.memory_view.rows();
+        let index = rows
+            .iter()
+            .position(|row| *row == memory::Row::Words(0x10))
+            .unwrap();
+        let top = px(index as f32 * memory::ROW_HEIGHT) + app.memory_view.scroll.offset().y;
+        assert!(top >= px(0.) && top < app.memory_view.scroll.bounds().size.height);
+        assert_eq!(
+            memory::value(&app.vm, 0x10, app.memory_view.bank(0)),
+            Some(0)
+        );
+        assert_eq!(app.memory_view.pending_reveal, None);
+        assert_eq!(app.memory_view.selected[0].address, 0x10);
     });
 }
 

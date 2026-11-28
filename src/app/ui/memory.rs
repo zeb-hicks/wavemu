@@ -66,17 +66,41 @@ fn word_at_x(grouping: VectorGrouping, x: f32) -> Option<usize> {
 }
 
 fn row_index(app: &WaveApp, address: u16) -> Option<usize> {
-    let mut index = 0;
-    for (section, &(_, start, end)) in SECTIONS.iter().enumerate() {
-        index += 1;
-        if app.memory_view.expanded[section] {
-            if (start..end).contains(&address) {
-                return Some(index + usize::from((address - start) / 4));
-            }
-            index += usize::from((end - start) / 4);
-        }
+    app.memory_view
+        .rows()
+        .iter()
+        .position(|row| *row == Row::Words(address & !3))
+}
+
+fn anchor_index(rows: &[Row], anchor: Row) -> Option<usize> {
+    if let Some(index) = rows.iter().position(|row| *row == anchor) {
+        return Some(index);
     }
-    None
+    let address = match anchor {
+        Row::Header(section) => return rows.iter().position(|row| *row == Row::Header(section)),
+        Row::Words(address) | Row::Ellipsis(address, _) => address,
+    };
+    let section = SECTIONS
+        .iter()
+        .position(|&(_, start, end)| (start..end).contains(&address))?;
+    let header = rows.iter().position(|row| *row == Row::Header(section))?;
+    rows.iter()
+        .enumerate()
+        .skip(header + 1)
+        .take_while(|(_, row)| !matches!(row, Row::Header(_)))
+        .min_by_key(|(_, row)| match **row {
+            Row::Words(row_address) => address.abs_diff(row_address),
+            Row::Ellipsis(start, end) => {
+                if (start..end).contains(&address) {
+                    0
+                } else {
+                    address.abs_diff(start).min(address.abs_diff(end - 4))
+                }
+            }
+            Row::Header(_) => unreachable!(),
+        })
+        .map(|(index, _)| index)
+        .or(Some(header))
 }
 
 fn location(address: u16, bank: u16) -> CodeAddress {
@@ -138,8 +162,28 @@ pub(super) fn render(
     palette: &Palette,
     cx: &mut Context<WaveApp>,
 ) -> impl IntoElement {
+    let old_rows = app.memory_view.rows();
+    let changed = app.memory_view.update_rows(&app.vm, &app.loaded_word_map);
     let rows = app.memory_view.rows();
     let scroll = app.memory_view.scroll.clone();
+    if changed {
+        app.memory_view.hovered = None;
+        if app.memory_view.pending_reveal.is_none()
+            && scroll.bounds().size.height > px(0.)
+            && !old_rows.is_empty()
+        {
+            let top = (-f32::from(scroll.offset().y)).max(0.);
+            let old_index = (top / ROW_HEIGHT).floor() as usize;
+            if let Some(anchor) = old_rows.get(old_index.min(old_rows.len() - 1))
+                && let Some(index) = anchor_index(&rows, *anchor)
+            {
+                let max =
+                    (px(rows.len() as f32 * ROW_HEIGHT) - scroll.bounds().size.height).max(px(0.));
+                let new_top = px(index as f32 * ROW_HEIGHT + top % ROW_HEIGHT).clamp(px(0.), max);
+                scroll.set_offset(point(scroll.offset().x, -new_top));
+            }
+        }
+    }
     if let Some(address) = app.memory_view.pending_reveal
         && scroll.bounds().size.height > px(0.)
         && let Some(index) = rows.iter().position(|row| *row == Row::Words(address))
@@ -199,17 +243,15 @@ pub(super) fn render(
     let click_rows = rows.clone();
     let content_height = px(rows.len() as f32 * ROW_HEIGHT);
 
-    let mut row_index = 0;
-    let headers = SECTIONS
+    let headers = rows
         .iter()
         .enumerate()
-        .map(|(section, &(_, start, end))| {
-            let element = header(app, section, row_index, &palette, cx);
-            row_index += 1;
-            if app.memory_view.expanded[section] {
-                row_index += usize::from((end - start) / 4);
+        .filter_map(|(index, row)| {
+            if let Row::Header(section) = *row {
+                Some(header(app, section, index, &palette, cx))
+            } else {
+                None
             }
-            element
         })
         .collect::<Vec<_>>();
 
@@ -298,6 +340,10 @@ pub(super) fn render(
                                 paint_rows.len(),
                             );
                             let app = entity.read(cx);
+                            let ellipses = range
+                                .clone()
+                                .filter(|&index| matches!(paint_rows[index], Row::Ellipsis(..)))
+                                .collect::<Vec<_>>();
                             let rows = range
                                 .filter_map(|index| {
                                     let Row::Words(address) = paint_rows[index] else {
@@ -348,11 +394,23 @@ pub(super) fn render(
                                     })
                                 }));
                             }
-                            rows
+                            (rows, ellipses)
                         },
-                        move |bounds, rows, window, cx| {
+                        move |bounds, (rows, ellipses), window, cx| {
                             for row in rows {
                                 paint_row(bounds, &row, &palette, window, cx);
+                            }
+                            for index in ellipses {
+                                paint_text(
+                                    "...".to_owned(),
+                                    point(
+                                        bounds.left() + px(4.),
+                                        bounds.top() + px(index as f32 * ROW_HEIGHT),
+                                    ),
+                                    palette.muted_foreground,
+                                    window,
+                                    cx,
+                                );
                             }
                         },
                     )
@@ -639,6 +697,75 @@ mod tests {
         assert_eq!(visible_rows(24., 48., 10), 1..2);
         assert_eq!(visible_rows(230., 300., 10), 9..10);
         assert_eq!(visible_rows(300., 400., 10), 10..10);
+    }
+
+    #[test]
+    fn scroll_anchor_tracks_rows_and_falls_back_within_the_section() {
+        let rows = [
+            Row::Header(0),
+            Row::Words(0),
+            Row::Ellipsis(4, 0x3c),
+            Row::Words(0x3c),
+            Row::Header(1),
+        ];
+        assert_eq!(anchor_index(&rows, Row::Words(0)), Some(1));
+        assert_eq!(anchor_index(&rows, Row::Words(0x20)), Some(2));
+        assert_eq!(anchor_index(&rows, Row::Ellipsis(8, 0x3c)), Some(2));
+        assert_eq!(anchor_index(&rows, Row::Header(1)), Some(4));
+        assert_eq!(anchor_index(&rows, Row::Words(0x40)), Some(4));
+    }
+
+    #[gpui_kit::test]
+    fn ellipsis_has_no_word_hit_or_geometry(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::app::install_theme(cx);
+        });
+        let (app, cx) = cx.add_window_view(WaveApp::new);
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.memory_view.expanded = [false, false, true, false, false, false, false];
+                app.workspace
+                    .show(super::super::DockView::Memory, window, cx);
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+        });
+        app.read_with(cx, |app, _| {
+            let rows = app.memory_view.rows();
+            let index = rows
+                .iter()
+                .position(|row| matches!(row, Row::Ellipsis(..)))
+                .unwrap();
+            let viewport = app.memory_view.scroll.bounds();
+            let position =
+                viewport.origin + point(px(ADDRESS_WIDTH + 1.), px(index as f32 * ROW_HEIGHT + 1.));
+            assert_eq!(hovered_word(app, &rows, position), None);
+            assert!(
+                mapped_word_bounds(
+                    app,
+                    CodeAddress {
+                        region: CodeRegion::Bank(app.memory_view.bank(0)),
+                        address: 0x104,
+                    },
+                )
+                .is_none()
+            );
+            let last = rows
+                .iter()
+                .position(|row| *row == Row::Words(0x2fc))
+                .unwrap();
+            let location = CodeAddress {
+                region: CodeRegion::Bank(app.memory_view.bank(0)),
+                address: 0x2fc,
+            };
+            let bounds = mapped_word_bounds(app, location).unwrap();
+            assert_eq!(
+                bounds.top(),
+                viewport.top() + app.memory_view.scroll.offset().y + px(last as f32 * ROW_HEIGHT)
+            );
+            assert_eq!(hovered_word(app, &rows, bounds.center()), Some(0x2fc));
+        });
     }
 
     #[test]

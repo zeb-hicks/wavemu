@@ -1,9 +1,12 @@
-use std::{cell::RefCell, rc::Rc};
+use std::rc::Rc;
 
 use gpui_kit::ScrollHandle;
 use meivm2::{MEM_BLOCK_END, MEM_BLOCK_START, SimulationVM, VMAccessPriv};
 
-use super::{CodeAddress, CodeRegion, USER_ID};
+use super::{CodeAddress, CodeRegion, USER_ID, source_map::MappedWord};
+
+#[cfg(test)]
+use std::cell::RefCell;
 
 pub(super) const ROW_HEIGHT: f32 = 24.;
 pub(super) const SECTIONS: [(&str, u16, u16); 7] = [
@@ -20,6 +23,7 @@ pub(super) const SECTIONS: [(&str, u16, u16); 7] = [
 pub(super) enum Row {
     Header(usize),
     Words(u16),
+    Ellipsis(u16, u16),
 }
 
 pub(super) struct MemoryView {
@@ -29,7 +33,7 @@ pub(super) struct MemoryView {
     pub(super) selected: Vec<CodeAddress>,
     pub(super) pending_reveal: Option<u16>,
     pub(super) hovered: Option<u16>,
-    cached_rows: RefCell<Option<([bool; SECTIONS.len()], Rc<Vec<Row>>)>>,
+    rows: Rc<Vec<Row>>,
     #[cfg(test)]
     pub(super) painted_words: RefCell<Vec<(u16, Option<u16>)>>,
 }
@@ -43,7 +47,7 @@ impl Default for MemoryView {
             selected: Vec::new(),
             pending_reveal: None,
             hovered: None,
-            cached_rows: RefCell::new(None),
+            rows: Rc::new(Vec::new()),
             #[cfg(test)]
             painted_words: RefCell::new(Vec::new()),
         }
@@ -56,21 +60,58 @@ impl MemoryView {
     }
 
     pub(super) fn rows(&self) -> Rc<Vec<Row>> {
-        if let Some((expanded, rows)) = &*self.cached_rows.borrow()
-            && *expanded == self.expanded
-        {
-            return rows.clone();
-        }
+        self.rows.clone()
+    }
+
+    pub(super) fn update_rows(&mut self, vm: &SimulationVM, mappings: &[MappedWord]) -> bool {
+        let active = vm
+            .find_user(USER_ID)
+            .map_or(0, |user| user.proc.bank1_select);
+        let bank = self.bank(active);
         let mut rows = Vec::new();
         for (index, &(_, start, end)) in SECTIONS.iter().enumerate() {
             rows.push(Row::Header(index));
             if self.expanded[index] {
-                rows.extend((start..end).step_by(4).map(Row::Words));
+                let mut trailing_start = end;
+                let trailing_value = value(vm, end - 1, bank);
+                while trailing_start > start && matches!(trailing_value, None | Some(0)) {
+                    let address = trailing_start - 4;
+                    let region = if index == 2 {
+                        CodeRegion::Bank(bank)
+                    } else {
+                        CodeRegion::Private
+                    };
+                    let eligible = (address..address + 4).all(|word| {
+                        value(vm, word, bank) == trailing_value
+                            && mappings
+                                .binary_search_by_key(
+                                    &CodeAddress {
+                                        region,
+                                        address: word,
+                                    },
+                                    |mapping| mapping.location,
+                                )
+                                .is_err()
+                    });
+                    if !eligible {
+                        break;
+                    }
+                    trailing_start = address;
+                }
+                if end - trailing_start >= 16 {
+                    rows.extend((start..=trailing_start).step_by(4).map(Row::Words));
+                    rows.push(Row::Ellipsis(trailing_start + 4, end - 4));
+                    rows.push(Row::Words(end - 4));
+                } else {
+                    rows.extend((start..end).step_by(4).map(Row::Words));
+                }
             }
         }
-        let rows = Rc::new(rows);
-        *self.cached_rows.borrow_mut() = Some((self.expanded, rows.clone()));
-        rows
+        if *self.rows == rows {
+            return false;
+        }
+        self.rows = Rc::new(rows);
+        true
     }
 
     pub(super) fn reveal(&mut self, locations: Vec<CodeAddress>, active_bank: u16) {
@@ -272,5 +313,159 @@ pub(super) fn value(vm: &SimulationVM, address: u16, bank: u16) -> Option<u16> {
         0x0300..=0x03ff => user.inspect_io(0, address),
         0x1000..=0x2fff => Some(vm.read_shared(address)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bank_view() -> (MemoryView, Box<SimulationVM>) {
+        let mut vm = SimulationVM::new();
+        vm.make_user(USER_ID).proc.bank1_select = MEM_BLOCK_START as u16;
+        let mut view = MemoryView::default();
+        view.expanded = [false, false, true, false, false, false, false];
+        (view, vm)
+    }
+
+    fn mapping(bank: u16, address: u16) -> MappedWord {
+        MappedWord {
+            location: CodeAddress {
+                region: CodeRegion::Bank(bank),
+                address,
+            },
+            source: 0..1,
+            source_parts: vec![0..1],
+            dim_link: false,
+            generated: false,
+        }
+    }
+
+    #[test]
+    fn only_long_trailing_zero_runs_are_elided() {
+        let (mut view, mut vm) = bank_view();
+        let user = vm.find_user_mut(USER_ID).unwrap();
+        user.write_priv(0, 0x2ec, 1);
+        user.write_priv(0, 0x2f0, 1);
+        view.update_rows(&vm, &[]);
+        assert!(view.rows().contains(&Row::Words(0x2f4)));
+        assert!(view.rows().contains(&Row::Words(0x2f8)));
+        assert!(
+            !view
+                .rows()
+                .iter()
+                .any(|row| matches!(row, Row::Ellipsis(..)))
+        );
+
+        vm.find_user_mut(USER_ID).unwrap().write_priv(0, 0x2f0, 0);
+        view.update_rows(&vm, &[]);
+        let rows = view.rows();
+        let index = rows
+            .iter()
+            .position(|row| *row == Row::Words(0x2f0))
+            .unwrap();
+        assert_eq!(
+            &rows[index..index + 3],
+            &[
+                Row::Words(0x2f0),
+                Row::Ellipsis(0x2f4, 0x2fc),
+                Row::Words(0x2fc)
+            ]
+        );
+
+        vm.find_user_mut(USER_ID).unwrap().write_priv(0, 0x2fc, 1);
+        view.update_rows(&vm, &[]);
+        assert!(
+            !view
+                .rows()
+                .iter()
+                .any(|row| matches!(row, Row::Ellipsis(..)))
+        );
+    }
+
+    #[test]
+    fn mapped_rows_interrupt_trailing_runs_in_the_viewed_bank() {
+        let (mut view, mut vm) = bank_view();
+        let bank = MEM_BLOCK_START as u16;
+        let block_count = vm.find_user(USER_ID).unwrap().mem_blocks.len();
+        view.update_rows(&vm, &[mapping(bank, 0x2e5)]);
+        assert_eq!(vm.find_user(USER_ID).unwrap().mem_blocks.len(), block_count);
+        let rows = view.rows();
+        assert!(rows.contains(&Row::Words(0x2e4)));
+        assert!(rows.contains(&Row::Words(0x2e8)));
+        assert!(rows.contains(&Row::Ellipsis(0x2ec, 0x2fc)));
+        view.update_rows(&vm, &[mapping(bank, 0x2ff)]);
+        assert!(
+            !view
+                .rows()
+                .iter()
+                .any(|row| matches!(row, Row::Ellipsis(..)))
+        );
+
+        view.update_rows(&vm, &[mapping(bank + 1, 0x2ff)]);
+        assert!(view.rows().contains(&Row::Ellipsis(0x104, 0x2fc)));
+        vm.find_user_mut(USER_ID).unwrap().write_priv(0, 0x2fc, 1);
+        view.bank_override = Some(bank + 1);
+        view.update_rows(&vm, &[]);
+        assert!(view.rows().contains(&Row::Ellipsis(0x104, 0x2fc)));
+        view.bank_override = Some(bank);
+        view.update_rows(&vm, &[]);
+        assert!(
+            !view
+                .rows()
+                .iter()
+                .any(|row| matches!(row, Row::Ellipsis(..)))
+        );
+        view.bank_override = Some(0);
+        view.update_rows(&vm, &[]);
+        assert!(view.rows().contains(&Row::Ellipsis(0x104, 0x2fc)));
+
+        view.update_rows(&vm, &[mapping(0, 0x2f3)]);
+        assert!(
+            !view
+                .rows()
+                .iter()
+                .any(|row| matches!(row, Row::Ellipsis(..)))
+        );
+        view.update_rows(&vm, &[mapping(0, 0x2ef)]);
+        let rows = view.rows();
+        let index = rows
+            .iter()
+            .position(|row| *row == Row::Words(0x2ec))
+            .unwrap();
+        assert_eq!(
+            &rows[index..index + 4],
+            &[
+                Row::Words(0x2ec),
+                Row::Words(0x2f0),
+                Row::Ellipsis(0x2f4, 0x2fc),
+                Row::Words(0x2fc),
+            ]
+        );
+
+        view.expanded = [false, false, false, false, true, false, false];
+        view.update_rows(&vm, &[]);
+        assert!(view.rows().contains(&Row::Words(0x400)));
+        assert!(view.rows().contains(&Row::Ellipsis(0x404, 0x7fc)));
+        assert!(view.rows().contains(&Row::Words(0x7fc)));
+
+        view.bank_override = Some(bank + 1);
+        view.expanded = [false, true, true, false, false, false, false];
+        view.update_rows(&vm, &[]);
+        let rows = view.rows();
+        let header = rows.iter().position(|row| *row == Row::Header(1)).unwrap();
+        assert_eq!(
+            &rows[header..header + 8],
+            &[
+                Row::Header(1),
+                Row::Words(0x40),
+                Row::Ellipsis(0x44, 0xfc),
+                Row::Words(0xfc),
+                Row::Header(2),
+                Row::Words(0x100),
+                Row::Ellipsis(0x104, 0x2fc),
+                Row::Words(0x2fc),
+            ]
+        );
     }
 }
