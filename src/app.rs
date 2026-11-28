@@ -973,6 +973,30 @@ impl WaveApp {
         cx.notify();
     }
 
+    fn skip_execution_delay(&mut self, local_only: bool, cx: &mut Context<Self>) {
+        let delay = self.execution_delay();
+        if delay == 0 {
+            return;
+        }
+
+        if local_only {
+            self.vm.make_user(USER_ID).proc.sleep_for = 0;
+            self.set_status(format!("Cleared {delay} local delay ticks."));
+        } else {
+            let was_running = self.run_state == VmRunState::Running;
+            if !was_running {
+                self.vm.user_run(USER_ID);
+            }
+            self.tick_vm(delay as usize);
+            if !was_running {
+                self.vm.user_halt(USER_ID);
+            }
+            self.set_status(format!("Skipped {delay} execution delay ticks."));
+        }
+        self.update_execution_line(cx);
+        cx.notify();
+    }
+
     fn run(&mut self, cx: &mut Context<Self>) {
         if self.run_state == VmRunState::Running {
             return;
@@ -1603,15 +1627,7 @@ fn vm_breakpoint_hit(vm: &mut SimulationVM) -> Option<u16> {
 
 fn execution_delay(vm: &mut SimulationVM) -> u32 {
     vm.find_user(USER_ID)
-        .and_then(|user| {
-            let status = user.proc.to_string();
-            status
-                .split_once("ria=")?
-                .0
-                .strip_prefix("SLEEP ")?
-                .parse()
-                .ok()
-        })
+        .map(|user| user.proc.sleep_for)
         .unwrap_or(0)
 }
 

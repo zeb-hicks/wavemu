@@ -2,6 +2,162 @@ use super::*;
 use gpui_kit::base::input::Position;
 use waveasm::assemble;
 
+#[gpui_kit::test]
+fn skip_delay_ticks_the_simulation_without_executing_the_next_instruction(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use gpui_kit::{Modifiers, MouseButton};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        install_theme(cx);
+    });
+    let (app, cx) = cx.add_window_view(WaveApp::new);
+    let source = ".code\nset r0, $1234\nhalt\n";
+    let program = assemble(source).unwrap();
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.editor
+                .update(cx, |editor, cx| editor.set_value(source, window, cx));
+            app.load_program(&program, source).unwrap();
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    assert!(cx.debug_bounds("skip-delay").is_none());
+
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.vm.make_user(USER_ID).proc.sleep_for = 3;
+            app.vm.make_user(1).proc.sleep_for = 10;
+            app.run_generation = 42;
+            app.editor
+                .update(cx, |editor, cx| editor.set_value("changed", window, cx));
+            cx.notify();
+        });
+        window.refresh();
+        window.draw(cx).clear(cx);
+    });
+    let skip = cx.debug_bounds("skip-delay").unwrap().center();
+    cx.simulate_mouse_down(skip, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(skip, MouseButton::Left, Modifiers::none());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    app.read_with(cx, |app, _| {
+        let local = app.vm.find_user(USER_ID).unwrap();
+        assert_eq!(local.proc.sleep_for, 0);
+        assert_eq!(local.proc.ins_ptr.x, CODE_START);
+        assert_eq!(local.proc.reg[0].x, 0);
+        assert!(!local.proc.is_running);
+        assert_eq!(app.run_state, VmRunState::Halted);
+        assert_eq!(app.run_generation, 42);
+        assert_eq!(app.vm.find_user(1).unwrap().proc.sleep_for, 7);
+    });
+    assert!(cx.debug_bounds("skip-delay").is_none());
+}
+
+#[gpui_kit::test]
+fn skip_delay_preserves_running_state_and_alt_click_only_clears_local_delay(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use gpui_kit::{Modifiers, MouseButton};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        install_theme(cx);
+    });
+    let (app, cx) = cx.add_window_view(WaveApp::new);
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.vm.user_run(USER_ID);
+            app.run_state = VmRunState::Running;
+            app.vm.make_user(USER_ID).proc.sleep_for = 2;
+            app.vm.make_user(1).proc.sleep_for = 10;
+            app.run_generation = 42;
+            cx.notify();
+        });
+        window.refresh();
+        window.draw(cx).clear(cx);
+    });
+    let skip = cx.debug_bounds("skip-delay").unwrap().center();
+    cx.simulate_mouse_down(skip, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(skip, MouseButton::Left, Modifiers::none());
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.run_state, VmRunState::Running);
+        assert_eq!(app.run_generation, 42);
+        assert!(app.vm.find_user(USER_ID).unwrap().proc.is_running);
+        assert_eq!(app.vm.find_user(USER_ID).unwrap().proc.sleep_for, 0);
+        assert_eq!(app.vm.find_user(1).unwrap().proc.sleep_for, 8);
+    });
+
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.vm.make_user(USER_ID).proc.sleep_for = 4;
+            cx.notify();
+        });
+        window.refresh();
+        window.draw(cx).clear(cx);
+    });
+    let skip = cx.debug_bounds("skip-delay").unwrap().center();
+    let alt = Modifiers {
+        alt: true,
+        ..Modifiers::none()
+    };
+    cx.simulate_mouse_down(skip, MouseButton::Left, alt);
+    cx.simulate_mouse_up(skip, MouseButton::Left, alt);
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.run_state, VmRunState::Running);
+        assert_eq!(app.run_generation, 42);
+        assert!(app.vm.find_user(USER_ID).unwrap().proc.is_running);
+        assert_eq!(app.vm.find_user(USER_ID).unwrap().proc.sleep_for, 0);
+        assert_eq!(app.vm.find_user(1).unwrap().proc.sleep_for, 8);
+    });
+}
+
+#[gpui_kit::test]
+fn skip_delay_preserves_a_stopped_breakpoint_state(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        install_theme(cx);
+    });
+    let (app, cx) = cx.add_window_view(WaveApp::new);
+    cx.update(|_, cx| {
+        app.update(cx, |app, cx| {
+            app.vm.make_user(USER_ID).proc.sleep_for = 2;
+            app.run_state = VmRunState::Breakpoint(CODE_START);
+            app.skip_execution_delay(false, cx);
+            assert_eq!(app.run_state, VmRunState::Breakpoint(CODE_START));
+            let local = app.vm.find_user(USER_ID).unwrap();
+            assert_eq!(local.proc.sleep_for, 0);
+            assert!(!local.proc.is_running);
+
+            let status = app.status.clone();
+            app.skip_execution_delay(false, cx);
+            assert_eq!(app.status, status);
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn skip_delay_handles_a_maximum_sleep_instruction_delay(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        install_theme(cx);
+    });
+    let (app, cx) = cx.add_window_view(WaveApp::new);
+    cx.update(|_, cx| {
+        app.update(cx, |app, cx| {
+            let local = app.vm.make_user(USER_ID);
+            local.proc.ins_ptr.x = CODE_START;
+            local.proc.sleep_for = u16::MAX.into();
+            app.skip_execution_delay(false, cx);
+            let local = app.vm.find_user(USER_ID).unwrap();
+            assert_eq!(local.proc.sleep_for, 0);
+            assert_eq!(local.proc.ins_ptr.x, CODE_START);
+            assert!(!local.proc.is_running);
+        });
+    });
+}
+
 #[test]
 fn preview_users_load_and_run_the_boid_program() {
     let mut vm = SimulationVM::new();

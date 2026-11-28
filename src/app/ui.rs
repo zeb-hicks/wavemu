@@ -127,15 +127,23 @@ fn execution_controls(
     cx: &mut Context<WaveApp>,
     palette: &Palette,
 ) -> Div {
+    let execution_delay = app.execution_delay();
     div()
         .flex()
         .items_center()
         .gap_2()
-        .child(run_state_indicator(
-            app.run_state,
-            app.execution_delay(),
-            palette,
-        ))
+        .child(run_state_indicator(app.run_state, execution_delay, palette))
+        .when(execution_delay > 0, |this| {
+            this.child(
+                Button::new("skip-delay")
+                    .debug_selector(|| "skip-delay".into())
+                    .label("Skip")
+                    .tooltip("Skip delay ticks; Alt-click to clear only the local CPU delay")
+                    .on_click(cx.listener(|this, event: &gpui_kit::ClickEvent, _, cx| {
+                        this.skip_execution_delay(event.modifiers().alt, cx);
+                    })),
+            )
+        })
         .child(
             Button::new("step")
                 .label("Step")
