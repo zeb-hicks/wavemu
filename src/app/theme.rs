@@ -39,6 +39,7 @@ pub(crate) struct Palette {
     pub(super) danger_foreground: Hsla,
     pub(super) warning: Hsla,
     pub(super) warning_foreground: Hsla,
+    pub(super) memory_mapping: Hsla,
     pub(super) jump_arrows: JumpArrowColors,
     pub(super) radius: Pixels,
 }
@@ -79,6 +80,7 @@ impl Palette {
             danger_foreground: theme.danger_foreground,
             warning: theme.warning,
             warning_foreground: theme.warning_foreground,
+            memory_mapping: rgb(0x60a5fa).into(),
             jump_arrows: JumpArrowColors {
                 conditional: rgb(0xfdb157).into(),
                 unconditional: rgb(0x60a5fa).into(),

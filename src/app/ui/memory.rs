@@ -478,6 +478,20 @@ fn paint_text(text: String, origin: Point<Pixels>, color: Hsla, window: &mut Win
     }
 }
 
+fn underline_color(selected: bool, link: Option<bool>, palette: &Palette) -> Option<Hsla> {
+    if selected {
+        Some(palette.accent_foreground)
+    } else {
+        link.map(|dim| {
+            if dim {
+                palette.memory_mapping.alpha(0.4)
+            } else {
+                palette.memory_mapping.alpha(0.6)
+            }
+        })
+    }
+}
+
 fn paint_row(
     bounds: Bounds<Pixels>,
     row: &PaintedRow,
@@ -513,18 +527,7 @@ fn paint_row(
             let word_left = bounds.left() + px(ADDRESS_WIDTH + column as f32 * WORD_WIDTH);
             let (text, color) = word_presentation(word.value, palette);
             paint_text(text, point(word_left + px(3.), y), color, window, cx);
-            if word.selected {
-                window.paint_quad(fill(
-                    Bounds::new(point(word_left, y), size(px(WORD_WIDTH), px(2.))),
-                    palette.accent_foreground,
-                ));
-            }
-            if let Some(dim) = word.link {
-                let color = if dim {
-                    palette.accent_foreground.alpha(0.7)
-                } else {
-                    palette.accent_foreground
-                };
+            if let Some(color) = underline_color(word.selected, word.link, palette) {
                 window.paint_quad(fill(
                     Bounds::new(
                         point(word_left, y + px(ROW_HEIGHT - 4.)),
@@ -552,6 +555,32 @@ fn paint_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui_kit::test]
+    fn followed_words_override_both_mapped_underline_opacities(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::app::install_theme(cx);
+            let palette = Palette::from_global(cx);
+            let blue = Hsla::from(gpui_kit::rgb(0x60a5fa));
+
+            assert_eq!(underline_color(false, None, &palette), None);
+            assert_eq!(
+                underline_color(false, Some(false), &palette),
+                Some(blue.alpha(0.6))
+            );
+            assert_eq!(
+                underline_color(false, Some(true), &palette),
+                Some(blue.alpha(0.4))
+            );
+            for link in [None, Some(false), Some(true)] {
+                assert_eq!(
+                    underline_color(true, link, &palette),
+                    Some(palette.accent_foreground)
+                );
+            }
+        });
+    }
 
     #[test]
     fn visible_range_is_clamped_and_includes_partial_rows() {
