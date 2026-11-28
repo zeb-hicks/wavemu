@@ -3,6 +3,7 @@ mod debugger;
 mod dock;
 mod memory;
 mod overlay;
+mod source_link;
 
 use super::WaveApp;
 use super::theme::Palette;
@@ -35,9 +36,13 @@ fn app_layout(
         .child(toolbar(app, window, cx, palette))
         .child(
             div()
+                .relative()
                 .flex_1()
                 .min_h(px(0.))
-                .child(app.workspace.area.clone()),
+                .child(app.workspace.area.clone())
+                .when(app.source_link.is_some(), |this| {
+                    this.child(source_link::render(cx.entity()))
+                }),
         )
         .when_some(app.layout_error.as_ref(), |this, error| {
             this.child(div().text_color(palette.danger).child(error.clone()))
@@ -162,3 +167,4 @@ fn execution_controls(
 }
 
 pub(super) use dock::{View as DockView, Workspace};
+pub(super) use source_link::SourceLink;

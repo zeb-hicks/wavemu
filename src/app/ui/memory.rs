@@ -19,6 +19,7 @@ use super::components::{VectorGrouping, word_presentation};
 const ADDRESS_WIDTH: f32 = 55.;
 const WORD_WIDTH: f32 = 41.25;
 const ROW_WIDTH: f32 = ADDRESS_WIDTH + 4. * WORD_WIDTH;
+pub(super) const WORD_ROW_GAP: f32 = 2.;
 
 struct PaintedWord {
     value: Option<u16>,
@@ -87,6 +88,31 @@ fn location(address: u16, bank: u16) -> CodeAddress {
         },
         address,
     }
+}
+
+pub(super) fn mapped_word_bounds(app: &WaveApp, target: CodeAddress) -> Option<Bounds<Pixels>> {
+    let active = app
+        .vm
+        .find_user(USER_ID)
+        .map_or(0, |user| user.proc.bank1_select);
+    if matches!(target.region, CodeRegion::Bank(bank) if bank != app.memory_view.bank(active)) {
+        return None;
+    }
+    let index = row_index(app, target.address)?;
+    let offset = usize::from(target.address % 4);
+    let group = grouping(&app.vm, target.address & !3);
+    let column = group.ranges().iter().find_map(|&(start, end)| {
+        (start <= offset && offset < end).then(|| start + end - 1 - offset)
+    })?;
+    let viewport = app.memory_view.scroll.bounds();
+    let bounds = Bounds::new(
+        point(
+            viewport.left() + px(ADDRESS_WIDTH + column as f32 * WORD_WIDTH),
+            viewport.top() + app.memory_view.scroll.offset().y + px(index as f32 * ROW_HEIGHT),
+        ),
+        size(px(WORD_WIDTH), px(ROW_HEIGHT - WORD_ROW_GAP)),
+    );
+    super::source_link::intersection(bounds, viewport)
 }
 
 fn hovered_word(app: &WaveApp, rows: &[Row], position: Point<Pixels>) -> Option<u16> {
@@ -518,7 +544,7 @@ fn paint_row(
     let y = bounds.top() + px(row.index as f32 * ROW_HEIGHT);
     let origin = point(bounds.left(), y);
     window.paint_quad(fill(
-        Bounds::new(origin, size(px(ROW_WIDTH), px(ROW_HEIGHT - 2.))),
+        Bounds::new(origin, size(px(ROW_WIDTH), px(ROW_HEIGHT - WORD_ROW_GAP))),
         palette.surface,
     ));
     paint_text(
@@ -531,7 +557,7 @@ fn paint_row(
     for &(start, end) in row.grouping.ranges() {
         let left = bounds.left() + px(ADDRESS_WIDTH + start as f32 * WORD_WIDTH);
         let width = px((end - start) as f32 * WORD_WIDTH);
-        let cell = Bounds::new(point(left, y), size(width, px(ROW_HEIGHT - 2.)));
+        let cell = Bounds::new(point(left, y), size(width, px(ROW_HEIGHT - WORD_ROW_GAP)));
         window.paint_quad(fill(cell, palette.background));
         window.paint_quad(fill(
             Bounds::new(cell.origin, size(px(1.), cell.size.height)),

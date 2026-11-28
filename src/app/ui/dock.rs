@@ -191,7 +191,6 @@ impl Workspace {
             .clone()
     }
 
-    #[cfg(test)]
     pub(in crate::app) fn is_selected(&self, view: View, cx: &App) -> bool {
         use gpui_kit::component::dock::PaneRef;
 
@@ -218,6 +217,39 @@ impl Workspace {
                     PaneRef::Split { .. } => false,
                 })
         })
+    }
+
+    pub(in crate::app) fn source_views_visible(&self, cx: &App) -> bool {
+        !self.area.read(cx).is_zoomed()
+            && self.is_selected(View::Code, cx)
+            && self.is_selected(View::Memory, cx)
+    }
+
+    #[cfg(test)]
+    pub(in crate::app) fn split_source_views(&self, window: &mut Window, cx: &mut App) {
+        let layout = DockLayout::h_split()
+            .child(
+                DockLayout::tabs().panel_view(self.handle(View::Code), cx),
+                None,
+            )
+            .child(
+                DockLayout::tabs().panel_view(self.handle(View::Memory), cx),
+                None,
+            );
+        self.area
+            .update(cx, |area, cx| area.set_center(layout, window, cx));
+    }
+
+    #[cfg(test)]
+    pub(in crate::app) fn zoom_view(&self, view: View, window: &mut Window, cx: &mut App) {
+        let id = self.id(view);
+        self.area.update(cx, |area, cx| {
+            let node = area
+                .layout(DockPlacement::Center)
+                .and_then(|tree| tree.find_panel_node(id))
+                .expect("view is in center layout");
+            area.set_zoomed_in(node, window, cx);
+        });
     }
 
     pub(in crate::app) fn show(&self, view: View, window: &mut Window, cx: &mut App) {

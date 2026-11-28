@@ -141,6 +141,7 @@ pub(crate) struct WaveApp {
     _layout_quit_subscription: Subscription,
     _layout_release_subscription: Subscription,
     memory_view: memory::MemoryView,
+    source_link: Option<ui::SourceLink>,
     run_generation: u64,
     compile_generation: u64,
     overlay_grab: Option<ActiveOverlayGrab>,
@@ -244,6 +245,7 @@ impl WaveApp {
         let editor_change_subscription =
             cx.subscribe(&editor, move |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
+                    this.source_link = None;
                     this.memory_view.selected.clear();
                     this.synced_cursor = None;
                     this.memory_source_current = this
@@ -360,6 +362,7 @@ impl WaveApp {
             _layout_quit_subscription: layout_quit_subscription,
             _layout_release_subscription: layout_release_subscription,
             memory_view: memory::MemoryView::default(),
+            source_link: None,
             run_generation: 0,
             compile_generation: 0,
             overlay_grab: None,
@@ -486,6 +489,7 @@ impl WaveApp {
                         })
                         .is_some()
                     {
+                        this.source_link = None;
                         this.compile_generation = this.compile_generation.wrapping_add(1);
                         this.pending_auto_program = None;
                         this.breakpoint_decorations.clear(cx);
@@ -791,6 +795,7 @@ impl WaveApp {
         self.source_regions = regions;
         self.private_code_end = private_code_end;
         self.loaded_word_map = loaded_word_map;
+        self.source_link = None;
         self.memory_view.selected.clear();
         self.synced_cursor = None;
         self.loaded_source = Some(source.to_owned());
@@ -861,6 +866,7 @@ impl WaveApp {
     }
 
     fn navigate_from_code(&mut self, offset: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.source_link = None;
         if !self.mapping_is_current(cx) {
             return;
         }
@@ -873,6 +879,7 @@ impl WaveApp {
         if locations.is_empty() {
             self.set_status("This source line has no loaded memory words.".to_owned());
         } else {
+            self.start_source_link(&[line], cx);
             let active_bank = self
                 .vm
                 .find_user(USER_ID)
@@ -890,6 +897,7 @@ impl WaveApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.source_link = None;
         if !self.mapping_is_current(cx) {
             return;
         }
@@ -898,6 +906,15 @@ impl WaveApp {
             .binary_search_by_key(&location, |word| word.location)
         {
             let parts = self.loaded_word_map[index].source_parts.clone();
+            let source = self
+                .loaded_source
+                .as_deref()
+                .expect("current mapping has loaded source");
+            let lines = parts
+                .iter()
+                .map(|part| line_at_offset(source, part.start))
+                .collect::<BTreeSet<_>>();
+            self.start_source_link(&lines.into_iter().collect::<Vec<_>>(), cx);
             self.editor.update(cx, |editor, cx| {
                 if let Some((first, rest)) = parts.split_first() {
                     editor.set_selected_range(first.clone(), cx);
@@ -917,6 +934,24 @@ impl WaveApp {
             ));
         }
         cx.notify();
+    }
+
+    fn start_source_link(&mut self, lines: &[usize], cx: &mut Context<Self>) {
+        if !self.workspace.source_views_visible(cx) {
+            return;
+        }
+        let Some(source) = self.loaded_source.as_deref() else {
+            return;
+        };
+        let links = lines
+            .iter()
+            .flat_map(|&line| {
+                self.line_locations(source, line)
+                    .into_iter()
+                    .map(move |location| (line, location))
+            })
+            .collect();
+        self.source_link = Some(ui::SourceLink::new(links));
     }
 
     fn step(&mut self, cx: &mut Context<Self>) {
