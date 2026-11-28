@@ -62,7 +62,7 @@ pub(in crate::app::ui) enum VectorGrouping {
 }
 
 impl VectorGrouping {
-    fn ranges(self) -> &'static [(usize, usize)] {
+    pub(in crate::app::ui) fn ranges(self) -> &'static [(usize, usize)] {
         match self {
             Self::Words => &[(0, 1), (1, 2), (2, 3), (3, 4)],
             Self::PairFirst => &[(0, 2), (2, 3), (3, 4)],
@@ -75,7 +75,8 @@ impl VectorGrouping {
         }
     }
 
-    pub(in crate::app::ui) fn split_on_difference<T: PartialEq>(self, values: &[T; 4]) -> Self {
+    #[cfg(test)]
+    fn split_on_difference<T: PartialEq>(self, values: &[T; 4]) -> Self {
         let joined = std::array::from_fn::<_, 3, _>(|index| {
             values[index] == values[index + 1]
                 && self
@@ -177,7 +178,10 @@ fn cell_words<'a>(
         .map(|index| word_presentation(values[index], palette))
 }
 
-fn word_presentation(value: Option<u16>, palette: &Palette) -> (String, Hsla) {
+pub(in crate::app::ui) fn word_presentation(
+    value: Option<u16>,
+    palette: &Palette,
+) -> (String, Hsla) {
     (
         value.map_or_else(|| "----".to_owned(), |value| format!("{value:04X}")),
         value.map_or(palette.foreground, rgb565_color),

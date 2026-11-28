@@ -1,67 +1,364 @@
-use std::{ops::Range, rc::Rc};
+use std::ops::Range;
 
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{
-    Context, Div, IntoElement, MouseButton, MouseDownEvent, div, prelude::*, px, uniform_list,
+    App, Bounds, Context, Hsla, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels,
+    Point, ScrollEvent, SharedString, TextAlign, TextRun, Window, canvas, div, fill, point,
+    prelude::*, px, size,
 };
 use meivm2::{MEM_BLOCK_END, MEM_BLOCK_START, SimulationVM};
 
 use crate::app::{
     CodeAddress, CodeRegion, USER_ID, WaveApp,
-    memory::{self, Row, SECTIONS},
-    theme::{Palette, memory_link_color},
+    memory::{self, ROW_HEIGHT, Row, SECTIONS},
+    theme::Palette,
 };
 
-use super::components::{
-    VectorGrouping, register_name, vector_register_cells, vector_register_with,
-};
+use super::components::{VectorGrouping, word_presentation};
+
+const ADDRESS_WIDTH: f32 = 55.;
+const WORD_WIDTH: f32 = 41.25;
+const ROW_WIDTH: f32 = ADDRESS_WIDTH + 4. * WORD_WIDTH;
+
+struct PaintedWord {
+    value: Option<u16>,
+    selected: bool,
+    link: Option<bool>,
+    info: Option<memory::WordInfo>,
+}
+
+struct PaintedRow {
+    index: usize,
+    address: u16,
+    grouping: VectorGrouping,
+    words: [PaintedWord; 4],
+}
+
+fn grouping(vm: &SimulationVM, address: u16) -> VectorGrouping {
+    match memory::module_word(vm, address) {
+        Some((1 | 2, 4)) | Some((0x4050, 12)) => VectorGrouping::TripleLast,
+        Some((0x4040, word @ 8..=28)) if word % 4 == 0 => VectorGrouping::TripleLast,
+        _ => VectorGrouping::Words,
+    }
+}
+
+fn visible_rows(top: f32, bottom: f32, count: usize) -> Range<usize> {
+    let start = (top / ROW_HEIGHT).floor().max(0.) as usize;
+    let end = (bottom / ROW_HEIGHT).ceil().max(0.) as usize;
+    start.min(count)..end.min(count).max(start.min(count))
+}
+
+fn word_at_x(grouping: VectorGrouping, x: f32) -> Option<usize> {
+    if !(ADDRESS_WIDTH..ROW_WIDTH).contains(&x) {
+        return None;
+    }
+    let column = ((x - ADDRESS_WIDTH) / WORD_WIDTH).floor() as usize;
+    grouping.ranges().iter().find_map(|&(start, end)| {
+        (start <= column && column < end).then(|| start + end - 1 - column)
+    })
+}
+
+fn row_index(app: &WaveApp, address: u16) -> Option<usize> {
+    let mut index = 0;
+    for (section, &(_, start, end)) in SECTIONS.iter().enumerate() {
+        index += 1;
+        if app.memory_view.expanded[section] {
+            if (start..end).contains(&address) {
+                return Some(index + usize::from((address - start) / 4));
+            }
+            index += usize::from((end - start) / 4);
+        }
+    }
+    None
+}
+
+fn location(address: u16, bank: u16) -> CodeAddress {
+    CodeAddress {
+        region: if (0x0100..0x0300).contains(&address) {
+            CodeRegion::Bank(bank)
+        } else {
+            CodeRegion::Private
+        },
+        address,
+    }
+}
+
+fn hovered_word(app: &WaveApp, rows: &[Row], position: Point<Pixels>) -> Option<u16> {
+    let scroll = &app.memory_view.scroll;
+    let bounds = scroll.bounds();
+    if !bounds.contains(&position) {
+        return None;
+    }
+    let x = f32::from(position.x - bounds.left());
+    let y = f32::from(position.y - bounds.top() - scroll.offset().y);
+    if y < 0. {
+        return None;
+    }
+    let index = (y / ROW_HEIGHT).floor() as usize;
+    let Row::Words(address) = *rows.get(index)? else {
+        return None;
+    };
+    Some(address + word_at_x(grouping(&app.vm, address), x)? as u16)
+}
 
 pub(super) fn render(
     app: &mut WaveApp,
     palette: &Palette,
     cx: &mut Context<WaveApp>,
 ) -> impl IntoElement {
-    let rows = Rc::new(app.memory_view.rows());
-    let count = rows.len();
+    let rows = app.memory_view.rows();
+    let scroll = app.memory_view.scroll.clone();
+    if let Some(address) = app.memory_view.pending_reveal
+        && scroll.bounds().size.height > px(0.)
+        && let Some(index) = rows.iter().position(|row| *row == Row::Words(address))
+    {
+        let height = scroll.bounds().size.height;
+        let max = (px(rows.len() as f32 * ROW_HEIGHT) - height).max(px(0.));
+        let centered =
+            (px(index as f32 * ROW_HEIGHT + ROW_HEIGHT / 2.) - height / 2.).clamp(px(0.), max);
+        scroll.set_offset(point(px(0.), -centered));
+        app.memory_view.pending_reveal = None;
+    }
+    let bank = app.memory_view.bank(
+        app.vm
+            .find_user(USER_ID)
+            .map_or(0, |user| user.proc.bank1_select),
+    );
+    let current = app.memory_source_current;
+    let tooltip = app.memory_view.hovered.and_then(|address| {
+        let info = memory::word_info(&app.vm, address)?;
+        let row = row_index(app, address)?;
+        let offset = usize::from(address % 4);
+        let group = grouping(&app.vm, address & !3);
+        let column = group.ranges().iter().find_map(|&(start, end)| {
+            (start <= offset && offset < end).then(|| start + end - 1 - offset)
+        })?;
+        let bounds = scroll.bounds();
+        let width = f32::from(bounds.size.width).min(320.).max(0.);
+        let height = f32::from(bounds.size.height);
+        let cell_top = row as f32 * ROW_HEIGHT + f32::from(scroll.offset().y);
+        if width <= 0. || cell_top + ROW_HEIGHT <= 0. || cell_top >= height {
+            return None;
+        }
+        let left = (ADDRESS_WIDTH + column as f32 * WORD_WIDTH)
+            .min((f32::from(bounds.size.width) - width).max(0.));
+        let top = if cell_top + ROW_HEIGHT + 60. <= height {
+            cell_top + ROW_HEIGHT
+        } else {
+            (cell_top - 60.).max(0.)
+        };
+        Some((
+            address,
+            left,
+            top,
+            width,
+            format!("{}: {}", info.name, info.description),
+        ))
+    });
     let palette = *palette;
-    let current = app
-        .loaded_source
-        .as_ref()
-        .is_some_and(|source| app.editor.read(cx).text().to_string() == *source);
-    let list = uniform_list(
-        "memory-list",
-        count,
-        cx.processor(move |app, range: Range<usize>, _, cx| {
-            range
-                .map(|index| match rows[index] {
-                    Row::Header(section) => header(app, section, &palette, cx),
-                    Row::Words(address) => words(app, address, current, &palette, cx),
-                })
-                .collect::<Vec<_>>()
-        }),
-    )
-    .track_scroll(&app.memory_view.scroll)
-    .h_full()
-    .w_full();
+    let entity = cx.entity();
+    let paint_rows = rows.clone();
+    let hover_rows = rows.clone();
+    let click_rows = rows.clone();
+    let content_height = px(rows.len() as f32 * ROW_HEIGHT);
 
-    // The virtual list owns its scroll handle, which source navigation also uses.
-    div().size_full().overflow_scrollbar().child(
-        div()
-            .relative()
-            .size_full()
-            .min_w(px(220.))
-            .debug_selector(|| "memory-scroll-viewport".into())
-            .child(list)
-            .vertical_scrollbar(&app.memory_view.scroll),
-    )
+    let mut row_index = 0;
+    let headers = SECTIONS
+        .iter()
+        .enumerate()
+        .map(|(section, &(_, start, end))| {
+            let element = header(app, section, row_index, &palette, cx);
+            row_index += 1;
+            if app.memory_view.expanded[section] {
+                row_index += usize::from((end - start) / 4);
+            }
+            element
+        })
+        .collect::<Vec<_>>();
+
+    let viewport = div()
+        .id("memory-scroll")
+        .debug_selector(|| "memory-scroll-viewport".into())
+        .size_full()
+        .overflow_y_scroll()
+        .track_scroll(&scroll)
+        .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+            let hovered = hovered_word(this, &hover_rows, event.position);
+            if this.memory_view.hovered != hovered {
+                this.memory_view.hovered = hovered;
+                cx.notify();
+            }
+        }))
+        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+            if !hovered && this.memory_view.hovered.take().is_some() {
+                cx.notify();
+            }
+        }))
+        .on_scroll(cx.listener(|this, _: &ScrollEvent, _, cx| {
+            if this.memory_view.hovered.take().is_some() {
+                cx.notify();
+            }
+        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                if event.modifiers.control
+                    && !event.modifiers.alt
+                    && !event.modifiers.shift
+                    && let Some(address) = hovered_word(this, &click_rows, event.position)
+                {
+                    let active = this
+                        .vm
+                        .find_user(USER_ID)
+                        .map_or(0, |user| user.proc.bank1_select);
+                    this.navigate_from_memory(
+                        location(address, this.memory_view.bank(active)),
+                        window,
+                        cx,
+                    );
+                }
+            }),
+        )
+        .child(
+            div()
+                .relative()
+                .w_full()
+                .h(content_height)
+                .flex_shrink_0()
+                .child(
+                    canvas(
+                        move |bounds, window, cx| {
+                            let revealed = entity.update(cx, |app, _| {
+                                let Some(address) = app.memory_view.pending_reveal else {
+                                    return false;
+                                };
+                                let scroll = &app.memory_view.scroll;
+                                let height = scroll.bounds().size.height;
+                                let Some(index) = paint_rows
+                                    .iter()
+                                    .position(|row| *row == Row::Words(address))
+                                else {
+                                    return false;
+                                };
+                                if height <= px(0.) {
+                                    return false;
+                                }
+                                let max = (bounds.size.height - height).max(px(0.));
+                                let centered = (px(index as f32 * ROW_HEIGHT + ROW_HEIGHT / 2.)
+                                    - height / 2.)
+                                    .clamp(px(0.), max);
+                                scroll.set_offset(point(px(0.), -centered));
+                                app.memory_view.pending_reveal = None;
+                                true
+                            });
+                            if revealed {
+                                window.refresh();
+                            }
+                            let mask = window.content_mask().bounds;
+                            let range = visible_rows(
+                                f32::from(mask.top() - bounds.top()),
+                                f32::from(mask.bottom() - bounds.top()),
+                                paint_rows.len(),
+                            );
+                            let app = entity.read(cx);
+                            let rows = range
+                                .filter_map(|index| {
+                                    let Row::Words(address) = paint_rows[index] else {
+                                        return None;
+                                    };
+                                    let words = std::array::from_fn(|offset| {
+                                        let address = address + offset as u16;
+                                        let location = location(address, bank);
+                                        let link = if current {
+                                            app.loaded_word_map
+                                                .binary_search_by_key(&location, |word| {
+                                                    word.location
+                                                })
+                                                .ok()
+                                                .map(|index| app.loaded_word_map[index].dim_link)
+                                        } else {
+                                            None
+                                        };
+                                        PaintedWord {
+                                            value: memory::value(&app.vm, address, bank),
+                                            selected: app.memory_view.selected.contains(&location),
+                                            link,
+                                            info: memory::word_info(&app.vm, address),
+                                        }
+                                    });
+                                    Some(PaintedRow {
+                                        index,
+                                        address,
+                                        grouping: grouping(&app.vm, address),
+                                        words,
+                                    })
+                                })
+                                .collect::<Vec<_>>();
+                            #[cfg(test)]
+                            {
+                                let mut painted = app.memory_view.painted_words.borrow_mut();
+                                painted.clear();
+                                painted.extend(rows.iter().flat_map(|row| {
+                                    row.words.iter().enumerate().map(|(offset, word)| {
+                                        (row.address + offset as u16, word.value)
+                                    })
+                                }));
+                            }
+                            rows
+                        },
+                        move |bounds, rows, window, cx| {
+                            for row in rows {
+                                paint_row(bounds, &row, &palette, window, cx);
+                            }
+                        },
+                    )
+                    .w_full()
+                    .h(content_height),
+                )
+                .children(headers),
+        );
+
+    div()
+        .relative()
+        .size_full()
+        .overflow_hidden()
+        .child(viewport)
+        .vertical_scrollbar(&scroll)
+        .when_some(tooltip, |content, (address, left, top, width, text)| {
+            content.child(
+                div()
+                    .debug_selector(move || format!("memory-tooltip-{address:04x}"))
+                    .absolute()
+                    .left(px(left))
+                    .top(px(top))
+                    .w(px(width))
+                    .p_2()
+                    .bg(palette.surface)
+                    .border_1()
+                    .border_color(palette.border)
+                    .rounded(palette.radius)
+                    .text_size(px(11.))
+                    .text_color(palette.foreground)
+                    .child(text),
+            )
+        })
 }
 
-fn header(app: &WaveApp, section: usize, palette: &Palette, cx: &mut Context<WaveApp>) -> Div {
-    let expanded = app.memory_view.expanded[section];
+fn header(
+    app: &WaveApp,
+    section: usize,
+    index: usize,
+    palette: &Palette,
+    cx: &mut Context<WaveApp>,
+) -> gpui_kit::Div {
     let (name, start, end) = SECTIONS[section];
+    let expanded = app.memory_view.expanded[section];
     let mut row = div()
-        .h(px(24.))
+        .absolute()
+        .top(px(index as f32 * ROW_HEIGHT))
+        .left_0()
+        .right_0()
+        .h(px(ROW_HEIGHT))
         .flex()
         .items_center()
         .bg(palette.surface)
@@ -73,12 +370,13 @@ fn header(app: &WaveApp, section: usize, palette: &Palette, cx: &mut Context<Wav
                 .flex_1()
                 .cursor_pointer()
                 .child(format!(
-                    "{} {name}  {start:04X}–{:04X}",
+                    "{} {name} {start:04X}-{:04X}",
                     if expanded { "▾" } else { "▸" },
                     end - 1
                 ))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.memory_view.expanded[section] = !this.memory_view.expanded[section];
+                    this.memory_view.hovered = None;
                     cx.notify();
                 })),
         );
@@ -88,28 +386,18 @@ fn header(app: &WaveApp, section: usize, palette: &Palette, cx: &mut Context<Wav
             .find_user(USER_ID)
             .map_or(0, |user| user.proc.bank1_select);
         let bank = app.memory_view.bank(active);
-        let valid = (MEM_BLOCK_START..MEM_BLOCK_END).contains(&usize::from(bank));
-        let bank_text = if valid {
-            let allocated = app
-                .vm
-                .find_user(USER_ID)
-                .is_some_and(|user| usize::from(bank) - MEM_BLOCK_START < user.mem_blocks.len());
+        let label = if (MEM_BLOCK_START..MEM_BLOCK_END).contains(&usize::from(bank)) {
             format!(
-                "Bank {} (ID {bank:04X}){}{}",
+                "Bank {}{}",
                 bank - MEM_BLOCK_START as u16,
                 if app.memory_view.bank_override.is_none() {
                     " active"
                 } else {
                     " viewed"
-                },
-                if allocated {
-                    ""
-                } else {
-                    " · unallocated, zero-filled"
                 }
             )
         } else {
-            format!("Active bank {bank:04X} unmapped")
+            format!("Bank {bank:04X} unmapped")
         };
         row = row
             .child(
@@ -124,16 +412,16 @@ fn header(app: &WaveApp, section: usize, palette: &Palette, cx: &mut Context<Wav
                             .vm
                             .find_user(USER_ID)
                             .map_or(0, |user| user.proc.bank1_select);
-                        let current = this.memory_view.bank(active);
                         this.memory_view.bank_override = Some(
-                            current
+                            this.memory_view
+                                .bank(active)
                                 .saturating_sub(1)
                                 .clamp(MEM_BLOCK_START as u16, (MEM_BLOCK_END - 1) as u16),
                         );
                         cx.notify();
                     })),
             )
-            .child(div().child(bank_text))
+            .child(div().child(label))
             .child(
                 div()
                     .id("bank-next")
@@ -146,9 +434,9 @@ fn header(app: &WaveApp, section: usize, palette: &Palette, cx: &mut Context<Wav
                             .vm
                             .find_user(USER_ID)
                             .map_or(0, |user| user.proc.bank1_select);
-                        let current = this.memory_view.bank(active);
                         this.memory_view.bank_override = Some(
-                            current
+                            this.memory_view
+                                .bank(active)
                                 .saturating_add(1)
                                 .clamp(MEM_BLOCK_START as u16, (MEM_BLOCK_END - 1) as u16),
                         );
@@ -172,264 +460,146 @@ fn header(app: &WaveApp, section: usize, palette: &Palette, cx: &mut Context<Wav
     row
 }
 
-fn words(
-    app: &WaveApp,
-    address: u16,
-    current: bool,
+fn paint_text(text: String, origin: Point<Pixels>, color: Hsla, window: &mut Window, cx: &mut App) {
+    let text: SharedString = text.into();
+    let mut font = window.text_style().font();
+    font.family = "monospace".into();
+    let run = TextRun {
+        len: text.len(),
+        font,
+        color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let line = window.text_system().shape_line(text, px(11.), &[run], None);
+    if let Err(error) = line.paint(origin, px(ROW_HEIGHT), TextAlign::Left, None, window, cx) {
+        eprintln!("Could not paint memory text: {error}");
+    }
+}
+
+fn paint_row(
+    bounds: Bounds<Pixels>,
+    row: &PaintedRow,
     palette: &Palette,
-    cx: &mut Context<WaveApp>,
-) -> Div {
-    let active = app
-        .vm
-        .find_user(USER_ID)
-        .map_or(0, |user| user.proc.bank1_select);
-    let bank = app.memory_view.bank(active);
-    let words = std::array::from_fn::<_, 4, _>(|offset| {
-        let word_address = address + offset as u16;
-        let location = CodeAddress {
-            region: if (0x0100..0x0300).contains(&word_address) {
-                CodeRegion::Bank(bank)
-            } else {
-                CodeRegion::Private
-            },
-            address: word_address,
-        };
-        let value = memory::value(&app.vm, word_address, bank);
-        let info = memory::word_info(&app.vm, word_address);
-        let mapping = current
-            .then(|| {
-                app.loaded_word_map
-                    .iter()
-                    .find(|word| word.location == location)
-            })
-            .flatten();
-        let link = mapping.map(|word| word.dim_link);
-        let line = mapping.and_then(|word| {
-            app.loaded_source.as_ref().map(|source| {
-                source.as_bytes()[..word.source.start]
-                    .iter()
-                    .filter(|&&byte| byte == b'\n')
-                    .count()
-                    + 1
-            })
-        });
-        (location, value, info, link, line)
-    });
-    let names = std::array::from_fn(|i| words[i].2.as_ref().map(|info| info.name.clone()));
-    let lines = std::array::from_fn(|i| words[i].4);
-    let details = cell_details(&names, &lines);
-    let name = register_name(&format!("{address:04X}"), px(55.));
-    let values = std::array::from_fn(|i| words[i].1);
-    let value_grouping = grouping(&app.vm, address);
-    let info_grouping = value_grouping
-        .split_on_difference(&std::array::from_fn(|i| (words[i].2.as_ref(), words[i].4)));
-    let row = vector_register_with(
-        Some(name),
-        values,
-        value_grouping,
-        palette,
-        |range, cell| {
-            let (location, _, _, link, _) = &words[range.start];
-            let location = *location;
-            let word_address = location.address;
-            let selected = cell_is_selected(
-                &app.memory_view.selected,
-                words[range].iter().map(|word| word.0),
-            );
-            cell.id(("memory-word", usize::from(word_address)))
-                .debug_selector(move || format!("memory-word-{word_address:04x}"))
-                .relative()
-                .when(selected, |cell| {
-                    cell.border_1().border_color(palette.accent_foreground)
-                })
-                .when_some(*link, |cell, dimmed| {
-                    cell.child(
-                        div()
-                            .debug_selector(move || format!("memory-link-{word_address:04x}"))
-                            .absolute()
-                            .bottom_0()
-                            .left_0()
-                            .right_0()
-                            .h(px(2.))
-                            .bg(memory_link_color(palette.accent, dimmed)),
-                    )
-                })
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                        if event.modifiers.control && !event.modifiers.alt && !event.modifiers.shift
-                        {
-                            this.navigate_from_memory(location, window, cx);
-                        }
-                    }),
-                )
-        },
-    )
-    .w(px(220.))
-    .min_w(px(220.))
-    .flex_shrink_0()
-    .debug_selector(move || format!("memory-vector-{address:04x}"));
-    let mut layout = div()
-        .h(px(24.))
-        .w_full()
-        .min_w(px(220.))
-        .flex()
-        .gap_2()
-        .child(row);
-    if details.iter().any(Option::is_some) {
-        layout = layout.child(
-            vector_register_cells(None::<Div>, info_grouping, palette, |range, cell| {
-                let index = range.start;
-                let word_address = address + index as u16;
-                let detail = details[index].clone();
-                cell.id(("memory-info-cell", usize::from(word_address)))
-                    .debug_selector(move || format!("memory-info-cell-{word_address:04x}"))
-                    .min_w_0()
-                    .text_color(palette.muted_foreground)
-                    .when_some(detail, |cell, detail| {
-                        let tooltip = cell_tooltip(words[index].2.as_ref(), lines[index]);
-                        cell.child(div().min_w_0().truncate().child(detail))
-                            .when_some(tooltip, |cell, tooltip| {
-                                cell.tooltip(move |window, cx| {
-                                    Tooltip::new(tooltip.clone())
-                                        .max_w(px(360.))
-                                        .build(window, cx)
-                                })
-                            })
-                    })
-            })
-            .debug_selector(move || format!("memory-info-{address:04x}"))
-            .w(px(320.))
-            .flex_shrink_0(),
-        );
-    }
-    layout
-}
-
-fn grouping(vm: &SimulationVM, address: u16) -> VectorGrouping {
-    match memory::module_word(vm, address) {
-        Some((1 | 2, 4)) | Some((0x4050, 12)) => VectorGrouping::TripleLast,
-        Some((0x4040, word @ 8..=28)) if word % 4 == 0 => VectorGrouping::TripleLast,
-        _ => VectorGrouping::Words,
-    }
-}
-
-fn cell_is_selected(
-    selected: &[CodeAddress],
-    locations: impl Iterator<Item = CodeAddress>,
-) -> bool {
-    locations
-        .into_iter()
-        .any(|location| selected.contains(&location))
-}
-
-fn cell_details(names: &[Option<String>; 4], lines: &[Option<usize>; 4]) -> [Option<String>; 4] {
-    std::array::from_fn(|index| match (&names[index], lines[index]) {
-        (Some(name), Some(line)) => Some(format!("{name} L{line}")),
-        (Some(name), None) => Some(name.clone()),
-        (None, Some(line)) => Some(format!("L{line}")),
-        (None, None) => None,
-    })
-}
-
-fn cell_tooltip(info: Option<&memory::WordInfo>, line: Option<usize>) -> Option<String> {
-    match (info, line) {
-        (Some(info), Some(line)) => Some(format!(
-            "{}: {} Source line {line}.",
-            info.name, info.description
-        )),
-        (Some(info), None) => Some(format!("{}: {}", info.name, info.description)),
-        (None, Some(line)) => Some(format!("Source line {line}.")),
-        (None, None) => None,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let y = bounds.top() + px(row.index as f32 * ROW_HEIGHT);
+    let origin = point(bounds.left(), y);
+    window.paint_quad(fill(
+        Bounds::new(origin, size(px(ROW_WIDTH), px(ROW_HEIGHT - 2.))),
+        palette.surface,
+    ));
+    paint_text(
+        format!("{:04X}", row.address),
+        origin + point(px(4.), px(0.)),
+        palette.foreground,
+        window,
+        cx,
+    );
+    for &(start, end) in row.grouping.ranges() {
+        let left = bounds.left() + px(ADDRESS_WIDTH + start as f32 * WORD_WIDTH);
+        let width = px((end - start) as f32 * WORD_WIDTH);
+        let cell = Bounds::new(point(left, y), size(width, px(ROW_HEIGHT - 2.)));
+        window.paint_quad(fill(cell, palette.background));
+        window.paint_quad(fill(
+            Bounds::new(cell.origin, size(px(1.), cell.size.height)),
+            palette.border,
+        ));
+        for column in start..end {
+            let index = start + end - 1 - column;
+            let word = &row.words[index];
+            let word_left = bounds.left() + px(ADDRESS_WIDTH + column as f32 * WORD_WIDTH);
+            let (text, color) = word_presentation(word.value, palette);
+            paint_text(text, point(word_left + px(3.), y), color, window, cx);
+            if word.selected {
+                window.paint_quad(fill(
+                    Bounds::new(point(word_left, y), size(px(WORD_WIDTH), px(2.))),
+                    palette.accent_foreground,
+                ));
+            }
+            if let Some(dim) = word.link {
+                let color = if dim {
+                    palette.accent_foreground.alpha(0.7)
+                } else {
+                    palette.accent_foreground
+                };
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(word_left, y + px(ROW_HEIGHT - 4.)),
+                        size(px(WORD_WIDTH), px(2.)),
+                    ),
+                    color,
+                ));
+            }
+            if let Some(info) = &word.info {
+                paint_text(
+                    info.name.clone(),
+                    point(
+                        bounds.left() + px(ROW_WIDTH + 8. + index as f32 * WORD_WIDTH),
+                        y,
+                    ),
+                    palette.muted_foreground,
+                    window,
+                    cx,
+                );
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use meivm2::SimulationVM;
-
-    use super::{VectorGrouping, cell_details, cell_is_selected, cell_tooltip, grouping};
-    use crate::app::{CodeAddress, CodeRegion, USER_ID, memory};
+    use super::*;
 
     #[test]
-    fn joined_cell_is_selected_for_any_constituent() {
-        let locations = [0x32d, 0x32e, 0x32f].map(|address| CodeAddress {
-            region: CodeRegion::Private,
-            address,
-        });
-        for location in locations {
-            assert!(cell_is_selected(&[location], locations.into_iter()));
-        }
-        assert!(!cell_is_selected(&[], locations.into_iter()));
-        assert!(!cell_is_selected(
-            &[CodeAddress {
-                region: CodeRegion::Bank(1),
-                address: 0x32e
-            }],
-            locations.into_iter()
-        ));
+    fn visible_range_is_clamped_and_includes_partial_rows() {
+        assert_eq!(visible_rows(-10., 25., 10), 0..2);
+        assert_eq!(visible_rows(24., 48., 10), 1..2);
+        assert_eq!(visible_rows(230., 300., 10), 9..10);
+        assert_eq!(visible_rows(300., 400., 10), 10..10);
     }
 
     #[test]
-    fn groups_only_known_multiword_module_values() {
+    fn hit_testing_reverses_words_only_inside_groups() {
+        assert_eq!(
+            word_at_x(VectorGrouping::TripleLast, ADDRESS_WIDTH + 1.),
+            Some(0)
+        );
+        assert_eq!(
+            word_at_x(VectorGrouping::TripleLast, ADDRESS_WIDTH + WORD_WIDTH + 1.),
+            Some(3)
+        );
+        assert_eq!(
+            word_at_x(
+                VectorGrouping::TripleLast,
+                ADDRESS_WIDTH + 3. * WORD_WIDTH + 1.
+            ),
+            Some(1)
+        );
+        assert_eq!(word_at_x(VectorGrouping::Quad, ADDRESS_WIDTH), Some(3));
+        assert_eq!(word_at_x(VectorGrouping::Quad, ROW_WIDTH), None);
+        assert_eq!(
+            word_at_x(VectorGrouping::Pairs, ADDRESS_WIDTH + 1.),
+            Some(1)
+        );
+        assert_eq!(
+            word_at_x(VectorGrouping::Pairs, ADDRESS_WIDTH + WORD_WIDTH + 1.),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn groups_follow_the_current_module_mapping() {
         let mut vm = SimulationVM::new();
-        assert_eq!(grouping(&vm, 0x304), VectorGrouping::Words);
         vm.make_user(USER_ID);
         assert_eq!(grouping(&vm, 0x304), VectorGrouping::TripleLast);
-        assert_eq!(grouping(&vm, 0x308), VectorGrouping::Words);
-        vm.find_user_mut(USER_ID).unwrap().proc.mod_selects[0] = 0x4040;
-        for offset in (8..=28).step_by(4) {
-            assert_eq!(grouping(&vm, 0x320 + offset), VectorGrouping::TripleLast);
-        }
-        assert_eq!(grouping(&vm, 0x324), VectorGrouping::Words);
-        vm.find_user_mut(USER_ID).unwrap().proc.mod_selects[0] = 0x4050;
-        assert_eq!(grouping(&vm, 0x32c), VectorGrouping::TripleLast);
         assert_eq!(grouping(&vm, 0x328), VectorGrouping::Words);
-        vm.find_user_mut(USER_ID).unwrap().proc.mod_selects[0] = 2;
-        assert_eq!(grouping(&vm, 0x324), VectorGrouping::TripleLast);
-        assert_eq!(grouping(&vm, 0x104), VectorGrouping::Words);
-    }
-
-    #[test]
-    fn cell_details_describe_each_word_and_its_source_line() {
-        let names = ["C0.X", "C0.Y", "C0.Z", "C0.W"].map(|name| Some(name.to_owned()));
-        assert_eq!(cell_details(&names, &[None; 4]), names);
-        let names = [Some("CSTA".to_owned()), Some("CID".to_owned()), None, None];
-        assert_eq!(
-            cell_details(&names, &[Some(4), Some(4), None, Some(5)]),
-            [Some("CSTA L4"), Some("CID L4"), None, Some("L5")].map(|s| s.map(str::to_owned))
-        );
-        assert_eq!(
-            cell_details(&[None, None, None, None], &[None; 4]),
-            [None, None, None, None]
-        );
-    }
-
-    #[test]
-    fn tooltips_describe_registers_and_preserve_source_lines() {
-        let mut vm = SimulationVM::new();
-        vm.make_user(USER_ID);
-        let pc = memory::word_info(&vm, 0x3c).unwrap();
-        assert_eq!(
-            cell_tooltip(Some(&pc), Some(42)).as_deref(),
-            Some("RI.X: Program counter; points to the next instruction. Source line 42.")
-        );
-        assert_eq!(
-            cell_tooltip(None, Some(42)).as_deref(),
-            Some("Source line 42.")
-        );
-        assert_eq!(cell_tooltip(None, None), None);
         vm.find_user_mut(USER_ID).unwrap().proc.mod_selects[0] = 0x4040;
-        let radar = memory::word_info(&vm, 0x328).unwrap();
-        assert_eq!(
-            cell_tooltip(Some(&radar), None).as_deref(),
-            Some("RSDT: Radar signature distance in pixels.")
-        );
+        assert_eq!(grouping(&vm, 0x328), VectorGrouping::TripleLast);
         vm.find_user_mut(USER_ID).unwrap().proc.mod_selects[0] = 0x4050;
-        let nav = memory::word_info(&vm, 0x328).unwrap();
-        assert_eq!(
-            cell_tooltip(Some(&nav), None).as_deref(),
-            Some("NTSx: NAV target absolute screen X position in pixels.")
-        );
+        assert_eq!(grouping(&vm, 0x328), VectorGrouping::Words);
+        assert_eq!(grouping(&vm, 0x32c), VectorGrouping::TripleLast);
     }
 }

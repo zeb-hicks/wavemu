@@ -123,6 +123,7 @@ pub(crate) struct WaveApp {
     source_regions: Vec<Option<CodeRegion>>,
     private_code_end: u16,
     loaded_word_map: Vec<source_map::MappedWord>,
+    memory_source_current: bool,
     pending_auto_program: Option<(AssembledProgram, String)>,
     loaded_source: Option<String>,
     current_file: Option<PathBuf>,
@@ -238,6 +239,10 @@ impl WaveApp {
             cx.subscribe(&editor, move |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.memory_view.selected.clear();
+                    this.memory_source_current = this
+                        .loaded_source
+                        .as_ref()
+                        .is_some_and(|source| this.editor.read(cx).text().to_string() == *source);
                     this.update_bank_section_tints(cx);
                     this.update_execution_line(cx);
                     changed_underlines.clear(cx);
@@ -246,6 +251,13 @@ impl WaveApp {
                     this.schedule_auto_compile(cx);
                 }
             });
+        let editor_navigation_subscription = cx.subscribe_in(
+            &editor,
+            window,
+            |this, _, event: &EditorControlClickEvent, window, cx| {
+                this.navigate_from_code(event.offset, window, cx);
+            },
+        );
         let tick_rate_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(DEFAULT_TICK_RATE.to_string())
@@ -254,13 +266,6 @@ impl WaveApp {
                 .max(MAX_TICK_RATE as f64)
                 .validate(|value, _| parse_tick_rate(value).is_some())
         });
-        let editor_navigation_subscription = cx.subscribe_in(
-            &editor,
-            window,
-            |this, _, event: &EditorControlClickEvent, window, cx| {
-                this.navigate_from_code(event.offset, window, cx);
-            },
-        );
         let workspace = ui::Workspace::new(cx.weak_entity(), window, cx);
         let mut layout_error = None;
         let layout_path = match path {
@@ -327,6 +332,7 @@ impl WaveApp {
             source_regions: Vec::new(),
             private_code_end: CODE_START,
             loaded_word_map: Vec::new(),
+            memory_source_current: false,
             pending_auto_program: None,
             loaded_source: None,
             current_file: None,
@@ -772,18 +778,17 @@ impl WaveApp {
         );
         self.memory_view.selected.clear();
         self.loaded_source = Some(source.to_owned());
+        self.memory_source_current = true;
         self.run_state = VmRunState::Halted;
     }
 
     fn mapping_is_current(&mut self, cx: &mut Context<Self>) -> bool {
         match self.loaded_source.as_deref() {
             None => self.set_status("Load a program before navigating memory.".to_owned()),
-            Some(source) if self.editor.read(cx).text().to_string() != source => {
-                self.set_status(
-                    "Memory navigation is unavailable until the loaded source matches the editor."
-                        .to_owned(),
-                );
-            }
+            Some(source) if self.editor.read(cx).text().to_string() != source => self.set_status(
+                "Memory navigation is unavailable until the loaded source matches the editor."
+                    .to_owned(),
+            ),
             Some(_) => return true,
         }
         cx.notify();
@@ -838,12 +843,11 @@ impl WaveApp {
         if !self.mapping_is_current(cx) {
             return;
         }
-        if let Some(word) = self
+        if let Ok(index) = self
             .loaded_word_map
-            .iter()
-            .find(|word| word.location == location)
+            .binary_search_by_key(&location, |word| word.location)
         {
-            let parts = word.source_parts.clone();
+            let parts = self.loaded_word_map[index].source_parts.clone();
             self.editor.update(cx, |editor, cx| {
                 if let Some((first, rest)) = parts.split_first() {
                     editor.set_selected_range(first.clone(), cx);

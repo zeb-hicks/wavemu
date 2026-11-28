@@ -1,5 +1,5 @@
 use gpui_kit::component::{Theme, ThemeMode, ThemeRegistry};
-use gpui_kit::{App, Hsla, Pixels, Rgba, px, rgb};
+use gpui_kit::{App, Hsla, Pixels, px, rgb};
 
 const SYNTAX_THEME_NAME: &str = "Wave2 Syntax";
 const SYNTAX_THEME_CONFIG: &str = r##"
@@ -32,7 +32,6 @@ pub(crate) struct Palette {
     pub(super) border: Hsla,
     pub(super) input_border: Hsla,
     pub(super) muted_foreground: Hsla,
-    pub(super) accent: Hsla,
     pub(super) accent_foreground: Hsla,
     pub(super) success: Hsla,
     pub(super) success_foreground: Hsla,
@@ -73,7 +72,6 @@ impl Palette {
             border: theme.border,
             input_border: theme.input,
             muted_foreground: theme.muted_foreground,
-            accent: theme.accent,
             accent_foreground: theme.accent_foreground,
             success: theme.success,
             success_foreground: theme.success_foreground,
@@ -91,11 +89,12 @@ impl Palette {
     }
 }
 
+#[cfg(test)]
 pub(super) fn memory_link_color(accent: Hsla, dimmed: bool) -> Hsla {
     if !dimmed {
         return accent;
     }
-    let mut color = Rgba::from(accent);
+    let mut color = gpui_kit::Rgba::from(accent);
     color.r *= 0.8;
     color.g *= 0.8;
     color.b *= 0.8;

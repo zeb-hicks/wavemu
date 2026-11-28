@@ -1,15 +1,12 @@
-use gpui_kit::{ScrollStrategy, UniformListScrollHandle};
+use std::{cell::RefCell, rc::Rc};
+
+use gpui_kit::ScrollHandle;
 use meivm2::{MEM_BLOCK_END, MEM_BLOCK_START, SimulationVM, VMAccessPriv};
 
 use super::{CodeAddress, CodeRegion, USER_ID};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Row {
-    Header(usize),
-    Words(u16),
-}
-
-pub(super) const SECTIONS: [(&str, u32, u32); 7] = [
+pub(super) const ROW_HEIGHT: f32 = 24.;
+pub(super) const SECTIONS: [(&str, u16, u16); 7] = [
     ("CPU registers", 0x0000, 0x0040),
     ("Private RAM", 0x0040, 0x0100),
     ("Banked RAM", 0x0100, 0x0300),
@@ -19,20 +16,36 @@ pub(super) const SECTIONS: [(&str, u32, u32); 7] = [
     ("Shared RAM", 0x1000, 0x3000),
 ];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Row {
+    Header(usize),
+    Words(u16),
+}
+
 pub(super) struct MemoryView {
+    pub(super) scroll: ScrollHandle,
     pub(super) expanded: [bool; SECTIONS.len()],
     pub(super) bank_override: Option<u16>,
     pub(super) selected: Vec<CodeAddress>,
-    pub(super) scroll: UniformListScrollHandle,
+    pub(super) pending_reveal: Option<u16>,
+    pub(super) hovered: Option<u16>,
+    cached_rows: RefCell<Option<([bool; SECTIONS.len()], Rc<Vec<Row>>)>>,
+    #[cfg(test)]
+    pub(super) painted_words: RefCell<Vec<(u16, Option<u16>)>>,
 }
 
 impl Default for MemoryView {
     fn default() -> Self {
         Self {
+            scroll: ScrollHandle::new(),
             expanded: [true, true, true, false, false, false, false],
             bank_override: None,
             selected: Vec::new(),
-            scroll: UniformListScrollHandle::new(),
+            pending_reveal: None,
+            hovered: None,
+            cached_rows: RefCell::new(None),
+            #[cfg(test)]
+            painted_words: RefCell::new(Vec::new()),
         }
     }
 }
@@ -42,68 +55,42 @@ impl MemoryView {
         self.bank_override.unwrap_or(active)
     }
 
-    pub(super) fn rows(&self) -> Vec<Row> {
+    pub(super) fn rows(&self) -> Rc<Vec<Row>> {
+        if let Some((expanded, rows)) = &*self.cached_rows.borrow()
+            && *expanded == self.expanded
+        {
+            return rows.clone();
+        }
         let mut rows = Vec::new();
         for (index, &(_, start, end)) in SECTIONS.iter().enumerate() {
             rows.push(Row::Header(index));
             if self.expanded[index] {
-                rows.extend(
-                    (start..end)
-                        .step_by(4)
-                        .map(|address| Row::Words(address as u16)),
-                );
+                rows.extend((start..end).step_by(4).map(Row::Words));
             }
         }
+        let rows = Rc::new(rows);
+        *self.cached_rows.borrow_mut() = Some((self.expanded, rows.clone()));
         rows
     }
 
     pub(super) fn reveal(&mut self, locations: Vec<CodeAddress>, active_bank: u16) {
         if let Some(first) = locations.first().copied() {
-            if let CodeRegion::Bank(bank) = first.region {
-                if self.bank(active_bank) != bank {
-                    self.bank_override = Some(bank);
-                }
+            if let CodeRegion::Bank(bank) = first.region
+                && self.bank(active_bank) != bank
+            {
+                self.bank_override = Some(bank);
             }
             for location in &locations {
-                if let Some(index) = section_for(location.address) {
+                if let Some(index) = SECTIONS
+                    .iter()
+                    .position(|&(_, start, end)| (start..end).contains(&location.address))
+                {
                     self.expanded[index] = true;
                 }
             }
+            self.pending_reveal = Some(first.address & !3);
             self.selected = locations;
-            if let Some(index) = self
-                .rows()
-                .iter()
-                .position(|row| *row == Row::Words(first.address & !3))
-            {
-                self.scroll.scroll_to_item(index, ScrollStrategy::Center);
-            }
         }
-    }
-}
-
-pub(super) fn section_for(address: u16) -> Option<usize> {
-    SECTIONS
-        .iter()
-        .position(|&(_, start, end)| (start..end).contains(&u32::from(address)))
-}
-
-pub(super) fn value(vm: &SimulationVM, address: u16, bank: u16) -> Option<u16> {
-    let user = vm.find_user(USER_ID)?;
-    match address {
-        0x0000..=0x00ff => Some(user.read_priv(0, address)),
-        0x0100..=0x02ff => {
-            if !(MEM_BLOCK_START..MEM_BLOCK_END).contains(&usize::from(bank)) {
-                return None;
-            }
-            Some(
-                user.mem_blocks
-                    .get(usize::from(bank) - MEM_BLOCK_START)
-                    .map_or(0, |block| block.mem[usize::from(address - 0x0100)]),
-            )
-        }
-        0x0300..=0x03ff => user.inspect_io(0, address),
-        0x1000..=0x2fff => Some(vm.read_shared(address)),
-        _ => None,
     }
 }
 
@@ -111,6 +98,21 @@ pub(super) fn value(vm: &SimulationVM, address: u16, bank: u16) -> Option<u16> {
 pub(super) struct WordInfo {
     pub(super) name: String,
     pub(super) description: &'static str,
+}
+
+pub(super) fn module_word(vm: &SimulationVM, address: u16) -> Option<(u16, u16)> {
+    if !(0x0300..0x0400).contains(&address) {
+        return None;
+    }
+    let user = vm.find_user(USER_ID)?;
+    let offset = address - 0x0300;
+    let slot = offset / 0x20;
+    let module = if slot == 0 {
+        1
+    } else {
+        user.proc.mod_selects[usize::from(slot - 1)]
+    };
+    Some((module, offset % 0x20))
 }
 
 pub(super) fn word_info(vm: &SimulationVM, address: u16) -> Option<WordInfo> {
@@ -253,18 +255,22 @@ pub(super) fn word_info(vm: &SimulationVM, address: u16) -> Option<WordInfo> {
         description,
     })
 }
-
-pub(super) fn module_word(vm: &SimulationVM, address: u16) -> Option<(u16, u16)> {
-    if !(0x0300..0x0400).contains(&address) {
-        return None;
-    }
+pub(super) fn value(vm: &SimulationVM, address: u16, bank: u16) -> Option<u16> {
     let user = vm.find_user(USER_ID)?;
-    let offset = address - 0x0300;
-    let slot = offset / 0x20;
-    let module = if slot == 0 {
-        1
-    } else {
-        user.proc.mod_selects[usize::from(slot - 1)]
-    };
-    Some((module, offset % 0x20))
+    match address {
+        0x0000..=0x00ff => Some(user.read_priv(0, address)),
+        0x0100..=0x02ff => {
+            if !(MEM_BLOCK_START..MEM_BLOCK_END).contains(&usize::from(bank)) {
+                return None;
+            }
+            Some(
+                user.mem_blocks
+                    .get(usize::from(bank) - MEM_BLOCK_START)
+                    .map_or(0, |block| block.mem[usize::from(address - 0x0100)]),
+            )
+        }
+        0x0300..=0x03ff => user.inspect_io(0, address),
+        0x1000..=0x2fff => Some(vm.read_shared(address)),
+        _ => None,
+    }
 }
