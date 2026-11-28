@@ -12,6 +12,8 @@ use crate::app::{CodeAddress, WaveApp, source_line_range};
 
 use super::memory;
 
+const FADE_DURATION: Duration = Duration::from_secs(3);
+
 #[derive(Clone)]
 pub(in crate::app) struct SourceLink {
     started: Instant,
@@ -32,7 +34,7 @@ impl SourceLink {
 }
 
 fn opacity(elapsed: Duration) -> f32 {
-    let t = elapsed.as_secs_f32();
+    let t = elapsed.as_secs_f32() / FADE_DURATION.as_secs_f32();
     if t >= 1. {
         return 0.;
     }
@@ -394,9 +396,10 @@ mod tests {
     #[test]
     fn fade_geometry_and_grouping() {
         assert_eq!(opacity(Duration::ZERO), 1.);
-        assert!(opacity(Duration::from_millis(500)) < 0.1);
+        assert!(opacity(Duration::from_millis(500)) > 0.);
         assert!(opacity(Duration::from_millis(999)) > 0.);
-        assert_eq!(opacity(Duration::from_secs(1)), 0.);
+        assert!(opacity(Duration::from_secs(2)) > 0.);
+        assert_eq!(opacity(Duration::from_secs(3)), 0.);
         let a = Bounds::new(point(px(0.), px(0.)), size(px(10.), px(10.)));
         let b = Bounds::new(point(px(20.), px(20.)), size(px(10.), px(10.)));
         assert_eq!(
@@ -677,7 +680,7 @@ mod tests {
                 assert!(app.source_link.as_ref().unwrap().painted.get() >= 4);
             });
             app.update(cx, |app, cx| {
-                app.source_link.as_mut().unwrap().started = Instant::now() - Duration::from_secs(2);
+                app.source_link.as_mut().unwrap().started = Instant::now() - Duration::from_secs(4);
                 cx.notify();
             });
             window.draw(cx).clear(cx);
