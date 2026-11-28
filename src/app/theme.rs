@@ -132,10 +132,10 @@ pub(crate) fn install(cx: &mut App) {
         theme.primary_hover = rgb(0xc2410c).into();
         theme.primary_active = rgb(0x92400e).into();
         theme.primary_foreground = rgb(0xfff7ed).into();
-        theme.button = theme.primary;
-        theme.button_hover = theme.primary_hover;
-        theme.button_active = theme.primary_active;
-        theme.button_foreground = theme.primary_foreground;
+        // theme.button = theme.primary;
+        // theme.button_hover = theme.primary_hover;
+        // theme.button_active = theme.primary_active;
+        // theme.button_foreground = theme.primary_foreground;
         theme.button_primary = theme.primary;
         theme.button_primary_hover = theme.primary_hover;
         theme.button_primary_active = theme.primary_active;
