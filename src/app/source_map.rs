@@ -498,6 +498,25 @@ pub(super) fn labelled_jumps(
     jumps
 }
 
+/// Lines directly above `line` that only declare labels, nearest first. Blank and comment
+/// lines between them are skipped. These label the same address as `line`.
+pub(super) fn label_lines_above(source: &str, line: usize) -> Vec<usize> {
+    let lines = source.lines().collect::<Vec<_>>();
+    let mut labels = Vec::new();
+    for index in (0..line.min(lines.len())).rev() {
+        let text = lines[index].split([';', '#']).next().unwrap_or_default().trim();
+        if text.is_empty() {
+            continue;
+        }
+        if text.split_whitespace().all(|word| word.starts_with(':')) {
+            labels.push(index);
+        } else {
+            break;
+        }
+    }
+    labels
+}
+
 pub(super) fn source_line_range(source: &str, line: usize) -> Option<Range<usize>> {
     let mut start = 0;
     for _ in 0..line {
@@ -509,4 +528,16 @@ pub(super) fn source_line_range(source: &str, line: usize) -> Option<Range<usize
         .find('\n')
         .map_or(source.len(), |newline| start + newline + 1);
     Some(start..end)
+}
+
+#[cfg(test)]
+mod label_tests {
+    use super::label_lines_above;
+
+    #[test]
+    fn finds_stacked_label_only_lines_above_an_instruction() {
+        let source = ".code\nnop\n:a\n; note\n:b\n\nnop\n";
+        assert_eq!(label_lines_above(source, 6), vec![4, 2]);
+        assert!(label_lines_above(source, 1).is_empty());
+    }
 }

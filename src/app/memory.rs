@@ -1,7 +1,9 @@
 use std::rc::Rc;
 
 use gpui_kit::ScrollHandle;
-use meivm2::{MEM_BLOCK_END, MEM_BLOCK_START, SimulationVM, VMAccessPriv};
+use meivm2::{
+    MEM_BLOCK_END, MEM_BLOCK_START, MEM_PRIV_V_END, MEM_PRIV_V_START, SimulationVM, VMAccessPriv,
+};
 
 use super::{CodeAddress, CodeRegion, USER_ID, source_map::MappedWord};
 
@@ -9,13 +11,14 @@ use super::{CodeAddress, CodeRegion, USER_ID, source_map::MappedWord};
 use std::cell::RefCell;
 
 pub(super) const ROW_HEIGHT: f32 = 24.;
+const CPU_REGISTERS_SECTION: usize = 0;
 pub(super) const SECTIONS: [(&str, u16, u16); 7] = [
     ("CPU registers", 0x0000, 0x0040),
     ("Private RAM", 0x0040, 0x0100),
     ("Banked RAM", 0x0100, 0x0300),
     ("Control and modules", 0x0300, 0x0400),
     ("Remote aperture (unimplemented)", 0x0400, 0x0800),
-    ("Volatile private RAM (unimplemented)", 0x0800, 0x1000),
+    ("Volatile private RAM", MEM_PRIV_V_START, MEM_PRIV_V_END),
     ("Shared RAM", 0x1000, 0x3000),
 ];
 
@@ -72,38 +75,51 @@ impl MemoryView {
         for (index, &(_, start, end)) in SECTIONS.iter().enumerate() {
             rows.push(Row::Header(index));
             if self.expanded[index] {
-                let mut trailing_start = end;
-                let trailing_value = value(vm, end - 1, bank);
-                while trailing_start > start && matches!(trailing_value, None | Some(0)) {
-                    let address = trailing_start - 4;
-                    let region = if index == 2 {
-                        CodeRegion::Bank(bank)
-                    } else {
-                        CodeRegion::Private
-                    };
-                    let eligible = (address..address + 4).all(|word| {
-                        value(vm, word, bank) == trailing_value
-                            && mappings
-                                .binary_search_by_key(
-                                    &CodeAddress {
-                                        region,
-                                        address: word,
-                                    },
-                                    |mapping| mapping.location,
-                                )
-                                .is_err()
-                    });
-                    if !eligible {
-                        break;
-                    }
-                    trailing_start = address;
-                }
-                if end - trailing_start >= 16 {
-                    rows.extend((start..=trailing_start).step_by(4).map(Row::Words));
-                    rows.push(Row::Ellipsis(trailing_start + 4, end - 4));
-                    rows.push(Row::Words(end - 4));
-                } else {
+                if index == CPU_REGISTERS_SECTION {
                     rows.extend((start..end).step_by(4).map(Row::Words));
+                    continue;
+                }
+                let region = if index == 2 {
+                    CodeRegion::Bank(bank)
+                } else {
+                    CodeRegion::Private
+                };
+                let blank_row = |address| {
+                    let row_value = value(vm, address, bank);
+                    (matches!(row_value, None | Some(0))
+                        && (address..address + 4).all(|word| {
+                            value(vm, word, bank) == row_value
+                                && mappings
+                                    .binary_search_by_key(
+                                        &CodeAddress {
+                                            region,
+                                            address: word,
+                                        },
+                                        |mapping| mapping.location,
+                                    )
+                                    .is_err()
+                        }))
+                    .then_some(row_value)
+                };
+                let mut address = start;
+                while address < end {
+                    let Some(row_value) = blank_row(address) else {
+                        rows.push(Row::Words(address));
+                        address += 4;
+                        continue;
+                    };
+                    let run_start = address;
+                    address += 4;
+                    while address < end && blank_row(address) == Some(row_value) {
+                        address += 4;
+                    }
+                    if address - run_start >= 16 {
+                        rows.push(Row::Words(run_start));
+                        rows.push(Row::Ellipsis(run_start + 4, address - 4));
+                        rows.push(Row::Words(address - 4));
+                    } else {
+                        rows.extend((run_start..address).step_by(4).map(Row::Words));
+                    }
                 }
             }
         }
@@ -311,6 +327,7 @@ pub(super) fn value(vm: &SimulationVM, address: u16, bank: u16) -> Option<u16> {
             )
         }
         0x0300..=0x03ff => user.inspect_io(0, address),
+        MEM_PRIV_V_START..MEM_PRIV_V_END => Some(user.read_priv(0, address)),
         0x1000..=0x2fff => Some(vm.read_shared(address)),
         _ => None,
     }
@@ -350,7 +367,64 @@ mod tests {
     }
 
     #[test]
-    fn only_long_trailing_zero_runs_are_elided() {
+    fn cpu_register_rows_are_never_elided() {
+        let mut vm = SimulationVM::new();
+        let mut view = MemoryView::default();
+        view.expanded = [true, true, false, false, false, false, false];
+        for with_user in [false, true] {
+            if with_user {
+                vm.make_user(USER_ID).write_priv(0, 0x20, 1);
+            }
+            view.update_rows(&vm, &[]);
+            let rows = view.rows();
+            let expected = (0..0x40).step_by(4).map(Row::Words).collect::<Vec<_>>();
+            assert_eq!(rows[0], Row::Header(0));
+            assert_eq!(&rows[1..17], expected);
+            assert_eq!(rows[17], Row::Header(1));
+            assert!(rows.contains(&Row::Ellipsis(0x44, 0xfc)));
+        }
+        view.expanded[0] = false;
+        view.update_rows(&vm, &[]);
+        assert_eq!(&view.rows()[..2], &[Row::Header(0), Row::Header(1)]);
+    }
+
+    #[test]
+    fn blank_runs_are_elided_anywhere_when_at_least_four_rows_long() {
+        let (mut view, mut vm) = bank_view();
+        let user = vm.find_user_mut(USER_ID).unwrap();
+        for address in [0x110, 0x120, 0x134, 0x144, 0x2fc] {
+            user.write_priv(0, address, 1);
+        }
+        view.update_rows(&vm, &[]);
+        let rows = view.rows();
+        let index = rows.iter().position(|row| *row == Row::Header(2)).unwrap();
+        assert_eq!(
+            &rows[index + 1..index + 17],
+            &[
+                Row::Words(0x100),
+                Row::Ellipsis(0x104, 0x10c),
+                Row::Words(0x10c),
+                Row::Words(0x110),
+                Row::Words(0x114),
+                Row::Words(0x118),
+                Row::Words(0x11c),
+                Row::Words(0x120),
+                Row::Words(0x124),
+                Row::Ellipsis(0x128, 0x130),
+                Row::Words(0x130),
+                Row::Words(0x134),
+                Row::Words(0x138),
+                Row::Words(0x13c),
+                Row::Words(0x140),
+                Row::Words(0x144),
+            ]
+        );
+        assert!(rows.contains(&Row::Ellipsis(0x14c, 0x2f8)));
+        assert!(rows.contains(&Row::Words(0x2fc)));
+    }
+
+    #[test]
+    fn trailing_zero_run_changes_follow_live_values() {
         let (mut view, mut vm) = bank_view();
         let user = vm.find_user_mut(USER_ID).unwrap();
         user.write_priv(0, 0x2ec, 1);
@@ -358,12 +432,7 @@ mod tests {
         view.update_rows(&vm, &[]);
         assert!(view.rows().contains(&Row::Words(0x2f4)));
         assert!(view.rows().contains(&Row::Words(0x2f8)));
-        assert!(
-            !view
-                .rows()
-                .iter()
-                .any(|row| matches!(row, Row::Ellipsis(..)))
-        );
+        assert!(view.rows().contains(&Row::Words(0x2fc)));
 
         vm.find_user_mut(USER_ID).unwrap().write_priv(0, 0x2f0, 0);
         view.update_rows(&vm, &[]);
@@ -383,16 +452,72 @@ mod tests {
 
         vm.find_user_mut(USER_ID).unwrap().write_priv(0, 0x2fc, 1);
         view.update_rows(&vm, &[]);
-        assert!(
-            !view
-                .rows()
-                .iter()
-                .any(|row| matches!(row, Row::Ellipsis(..)))
-        );
+        assert!(view.rows().contains(&Row::Words(0x2f4)));
+        assert!(view.rows().contains(&Row::Words(0x2f8)));
     }
 
     #[test]
-    fn mapped_rows_interrupt_trailing_runs_in_the_viewed_bank() {
+    fn interior_runs_split_and_merge_when_values_or_mappings_change() {
+        let (mut view, mut vm) = bank_view();
+        let bank = MEM_BLOCK_START as u16;
+        vm.find_user_mut(USER_ID).unwrap().write_priv(0, 0x2fc, 1);
+        view.update_rows(&vm, &[]);
+        assert!(view.rows().contains(&Row::Ellipsis(0x104, 0x2f8)));
+        assert!(!view.rows().contains(&Row::Words(0x180)));
+
+        vm.find_user_mut(USER_ID).unwrap().write_priv(0, 0x182, 1);
+        view.update_rows(&vm, &[]);
+        assert!(view.rows().contains(&Row::Words(0x180)));
+        assert!(view.rows().contains(&Row::Ellipsis(0x104, 0x17c)));
+        assert!(view.rows().contains(&Row::Ellipsis(0x188, 0x2f8)));
+
+        vm.find_user_mut(USER_ID).unwrap().write_priv(0, 0x182, 0);
+        view.update_rows(&vm, &[mapping(bank, 0x182)]);
+        assert!(view.rows().contains(&Row::Words(0x180)));
+        assert!(view.rows().contains(&Row::Ellipsis(0x104, 0x17c)));
+        assert!(view.rows().contains(&Row::Ellipsis(0x188, 0x2f8)));
+
+        view.update_rows(&vm, &[mapping(bank + 1, 0x182)]);
+        assert!(!view.rows().contains(&Row::Words(0x180)));
+        assert!(view.rows().contains(&Row::Ellipsis(0x104, 0x2f8)));
+    }
+
+    #[test]
+    fn mapped_rows_split_unavailable_runs() {
+        let (mut view, vm) = bank_view();
+        view.expanded = [false, false, false, false, true, true, false];
+        let mut mapped = mapping(0, 0x501);
+        mapped.location.region = CodeRegion::Private;
+        view.update_rows(&vm, &[mapped]);
+        let rows = view.rows();
+        assert!(rows.contains(&Row::Ellipsis(0x404, 0x4fc)));
+        assert!(rows.contains(&Row::Words(0x500)));
+        assert!(rows.contains(&Row::Ellipsis(0x508, 0x7fc)));
+        assert!(rows.contains(&Row::Ellipsis(0x804, 0xffc)));
+    }
+
+    #[test]
+    fn volatile_memory_rows_follow_live_values() {
+        let mut vm = SimulationVM::new();
+        vm.make_user(USER_ID);
+        let mut view = MemoryView::default();
+        view.expanded = [false, false, false, false, false, true, false];
+        view.update_rows(&vm, &[]);
+        assert!(view.rows().contains(&Row::Ellipsis(0x804, 0xffc)));
+
+        vm.find_user_mut(USER_ID).unwrap().write_priv(0, 0xff8, 1);
+        view.update_rows(&vm, &[]);
+        assert!(view.rows().contains(&Row::Words(0xff8)));
+        assert!(view.rows().contains(&Row::Ellipsis(0x804, 0xff4)));
+        assert!(view.rows().contains(&Row::Words(0xffc)));
+
+        vm.find_user_mut(USER_ID).unwrap().write_priv(0, 0xff8, 0);
+        view.update_rows(&vm, &[]);
+        assert!(view.rows().contains(&Row::Ellipsis(0x804, 0xffc)));
+    }
+
+    #[test]
+    fn mapped_rows_interrupt_runs_in_the_viewed_bank() {
         let (mut view, mut vm) = bank_view();
         let bank = MEM_BLOCK_START as u16;
         let block_count = vm.find_user(USER_ID).unwrap().mem_blocks.len();
@@ -403,12 +528,8 @@ mod tests {
         assert!(rows.contains(&Row::Words(0x2e8)));
         assert!(rows.contains(&Row::Ellipsis(0x2ec, 0x2fc)));
         view.update_rows(&vm, &[mapping(bank, 0x2ff)]);
-        assert!(
-            !view
-                .rows()
-                .iter()
-                .any(|row| matches!(row, Row::Ellipsis(..)))
-        );
+        assert!(view.rows().contains(&Row::Words(0x2fc)));
+        assert!(view.rows().contains(&Row::Ellipsis(0x104, 0x2f8)));
 
         view.update_rows(&vm, &[mapping(bank + 1, 0x2ff)]);
         assert!(view.rows().contains(&Row::Ellipsis(0x104, 0x2fc)));
@@ -418,23 +539,16 @@ mod tests {
         assert!(view.rows().contains(&Row::Ellipsis(0x104, 0x2fc)));
         view.bank_override = Some(bank);
         view.update_rows(&vm, &[]);
-        assert!(
-            !view
-                .rows()
-                .iter()
-                .any(|row| matches!(row, Row::Ellipsis(..)))
-        );
+        assert!(view.rows().contains(&Row::Words(0x2fc)));
+        assert!(view.rows().contains(&Row::Ellipsis(0x104, 0x2f8)));
         view.bank_override = Some(0);
         view.update_rows(&vm, &[]);
         assert!(view.rows().contains(&Row::Ellipsis(0x104, 0x2fc)));
 
         view.update_rows(&vm, &[mapping(0, 0x2f3)]);
-        assert!(
-            !view
-                .rows()
-                .iter()
-                .any(|row| matches!(row, Row::Ellipsis(..)))
-        );
+        assert!(view.rows().contains(&Row::Words(0x2f0)));
+        assert!(view.rows().contains(&Row::Words(0x2f4)));
+        assert!(view.rows().contains(&Row::Words(0x2fc)));
         view.update_rows(&vm, &[mapping(0, 0x2ef)]);
         let rows = view.rows();
         let index = rows

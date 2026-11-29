@@ -369,6 +369,30 @@ fn upstream_memory_section_loads_into_the_vm() {
 }
 
 #[test]
+fn volatile_memory_executes_and_survives_program_reload() {
+    let program = assemble(".code\nhalt\n").unwrap();
+    let mut vm = SimulationVM::new();
+    load_program_into_user(&mut vm, USER_ID, &program).unwrap();
+    let user = vm.find_user_mut(USER_ID).unwrap();
+    for (offset, word) in [0x0107, 0x8106, 0x0000].into_iter().enumerate() {
+        user.write_priv(0, 0x900 + offset as u16, word);
+    }
+    user.proc.cval[0].x = 0x1234;
+    user.proc.cval[0].y = 0x2345;
+    user.proc.cval[1].x = meivm2::MEM_PRIV_V_END - 1;
+    user.proc.ins_ptr.x = 0x900;
+    vm.user_run(USER_ID);
+    vm.tick(40);
+
+    assert!(!vm.find_user(USER_ID).unwrap().proc.is_running);
+    assert_eq!(memory::value(&vm, 0x0fff, 0), Some(0x1234));
+    assert_eq!(memory::value(&vm, 0x0800, 0), Some(0x2345));
+    load_program_into_user(&mut vm, USER_ID, &program).unwrap();
+    assert_eq!(memory::value(&vm, 0x0fff, 0), Some(0x1234));
+    assert_eq!(memory::value(&vm, 0x0800, 0), Some(0x2345));
+}
+
+#[test]
 fn banked_program_loads_executes_and_reloads_cleanly() {
     let source = ".memory\n1234\n.code\njmp :first\n:done\nhalt\n.bank 1\n:first\nset r0, $4321\njmp :second\n.bank 255\n:second\nset r1, $5678\njmp :done\n";
     let program = assemble(source).unwrap();
@@ -950,6 +974,9 @@ fn memory_inspection_is_read_only_and_respects_banks_and_module_mapping() {
     user.proc.mod_selects[0] = 0x4000;
     user.ship.flight.req_vel_x = 0x1234;
     user.write_priv(0, 0x100, 0xabcd);
+    user.write_priv(0, 0x800, 0x1234);
+    user.write_priv(0, 0xfff, 0x5678);
+    user.write_priv(1, 0x800, 0xffff);
     let block_count = user.mem_blocks.len();
 
     assert_eq!(memory::value(&vm, 0x100, 0x10), Some(0xabcd));
@@ -957,6 +984,9 @@ fn memory_inspection_is_read_only_and_respects_banks_and_module_mapping() {
     assert_eq!(memory::value(&vm, 0x100, 0), None);
     assert_eq!(memory::value(&vm, 0x324, 0), Some(0x1234));
     assert_eq!(memory::value(&vm, 0x400, 0), None);
+    assert_eq!(memory::value(&vm, 0x7ff, 0), None);
+    assert_eq!(memory::value(&vm, 0x800, 0), Some(0x1234));
+    assert_eq!(memory::value(&vm, 0xfff, 0), Some(0x5678));
     assert_eq!(memory::value(&vm, 0x1000, 0), Some(0));
     assert_eq!(memory::value(&vm, 0x3000, 0), None);
     let user = vm.find_user(USER_ID).unwrap();
@@ -966,6 +996,47 @@ fn memory_inspection_is_read_only_and_respects_banks_and_module_mapping() {
 
     vm.find_user_mut(USER_ID).unwrap().proc.mod_selects[0] = 0x4050;
     assert_eq!(memory::value(&vm, 0x324, 0), Some(0));
+}
+
+#[gpui_kit::test]
+fn volatile_memory_is_painted_and_updates(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        install_theme(cx);
+    });
+    let (app, cx) = cx.add_window_view(WaveApp::new);
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.memory_view.expanded = [false, false, false, false, false, true, false];
+            app.vm.make_user(USER_ID).write_priv(0, 0x800, 0x1234);
+            app.workspace.show(ui::DockView::Memory, window, cx);
+        });
+        window.draw(cx).clear(cx);
+    });
+    app.read_with(cx, |app, _| {
+        assert!(
+            app.memory_view
+                .painted_words
+                .borrow()
+                .contains(&(0x800, Some(0x1234)))
+        );
+    });
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.vm.make_user(USER_ID).write_priv(0, 0x800, 0x5678);
+            cx.notify();
+        });
+        window.refresh();
+        window.draw(cx).clear(cx);
+    });
+    app.read_with(cx, |app, _| {
+        assert!(
+            app.memory_view
+                .painted_words
+                .borrow()
+                .contains(&(0x800, Some(0x5678)))
+        );
+    });
 }
 
 #[test]
@@ -999,7 +1070,9 @@ fn memory_table_virtualizes_and_scrolls_to_the_last_row(cx: &mut gpui_kit::TestA
             app.memory_view.expanded.fill(true);
             let user = app.vm.find_user_mut(USER_ID).unwrap();
             user.proc.bank1_select = MEM_BLOCK_START as u16;
-            user.write_priv(0, 0x2fc, 1);
+            for address in (0x100..0x300).step_by(4) {
+                user.write_priv(0, address, 1);
+            }
             app.workspace.show(ui::DockView::Memory, window, cx)
         });
         window.draw(cx).clear(cx);
@@ -1143,7 +1216,7 @@ fn memory_paints_latest_vm_value_on_the_next_update(cx: &mut gpui_kit::TestAppCo
 }
 
 #[gpui_kit::test]
-fn memory_scroll_anchors_visible_row_when_trailing_zeros_change(cx: &mut gpui_kit::TestAppContext) {
+fn memory_scroll_anchors_visible_row_when_blank_runs_change(cx: &mut gpui_kit::TestAppContext) {
     cx.update(|cx| {
         gpui_kit::init(cx);
         install_theme(cx);
@@ -1155,7 +1228,9 @@ fn memory_scroll_anchors_visible_row_when_trailing_zeros_change(cx: &mut gpui_ki
             let user = app.vm.find_user_mut(USER_ID).unwrap();
             user.proc.bank1_select = MEM_BLOCK_START as u16;
             user.write_priv(0, 0x40, 1);
-            user.write_priv(0, 0x2fc, 1);
+            for address in (0x100..0x300).step_by(4) {
+                user.write_priv(0, address, 1);
+            }
             app.workspace.show(ui::DockView::Memory, window, cx);
             cx.notify();
         });
@@ -1195,6 +1270,85 @@ fn memory_scroll_anchors_visible_row_when_trailing_zeros_change(cx: &mut gpui_ki
         assert_eq!(
             scroll.offset().y,
             -px(new_index as f32 * memory::ROW_HEIGHT + 7.)
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn memory_scroll_anchors_a_row_as_an_interior_run_folds_and_unfolds(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        install_theme(cx);
+    });
+    let (app, cx) = cx.add_window_view(WaveApp::new);
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.memory_view.expanded = [false, false, true, false, false, false, false];
+            let user = app.vm.find_user_mut(USER_ID).unwrap();
+            user.proc.bank1_select = MEM_BLOCK_START as u16;
+            for address in (0x100..0x300).step_by(4) {
+                user.write_priv(0, address, 1);
+            }
+            app.workspace.show(ui::DockView::Memory, window, cx);
+        });
+        window.draw(cx).clear(cx);
+    });
+    let scroll = app.read_with(cx, |app, _| app.memory_view.scroll.clone());
+    let old_index = app.read_with(cx, |app, _| {
+        app.memory_view
+            .rows()
+            .iter()
+            .position(|row| *row == memory::Row::Words(0x204))
+            .unwrap()
+    });
+    scroll.set_offset(gpui_kit::point(
+        px(0.),
+        -px(old_index as f32 * memory::ROW_HEIGHT + 7.),
+    ));
+    cx.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+        app.update(cx, |app, cx| {
+            let user = app.vm.find_user_mut(USER_ID).unwrap();
+            for address in (0x200..0x210).step_by(4) {
+                user.write_priv(0, address, 0);
+            }
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    app.read_with(cx, |app, _| {
+        let rows = app.memory_view.rows();
+        let index = rows
+            .iter()
+            .position(|row| *row == memory::Row::Ellipsis(0x204, 0x20c))
+            .unwrap();
+        assert_eq!(
+            scroll.offset().y,
+            -px(index as f32 * memory::ROW_HEIGHT + 7.)
+        );
+    });
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.vm
+                .find_user_mut(USER_ID)
+                .unwrap()
+                .write_priv(0, 0x208, 1);
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    app.read_with(cx, |app, _| {
+        let rows = app.memory_view.rows();
+        let index = rows
+            .iter()
+            .position(|row| *row == memory::Row::Words(0x204))
+            .unwrap();
+        assert_eq!(
+            scroll.offset().y,
+            -px(index as f32 * memory::ROW_HEIGHT + 7.)
         );
     });
 }
@@ -2284,5 +2438,49 @@ fn flocking_example_loads_with_source_mapping(cx: &mut gpui_kit::TestAppContext)
         let user = app.vm.find_user(USER_ID).unwrap();
         assert_eq!(user.mem_blocks.len(), 4);
         assert_eq!(user.proc.ins_ptr.x, CODE_START);
+    });
+}
+
+#[gpui_kit::test]
+fn profiling_draws_heat_and_computed_jump_destinations(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        install_theme(cx);
+    });
+    let (app, cx) = cx.add_window_view(WaveApp::new);
+    let source = ".code\nset r1, $0046\nmov ri, r1\nnop\nnop\nnop\nnop\nhalt\n";
+    let program = assemble(source).unwrap();
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.editor
+                .update(cx, |editor, cx| editor.set_value(source, window, cx));
+            app.load_program(&program, source).unwrap();
+            app.program = Some(program.clone());
+            app.vm.user_run(USER_ID);
+            app.tick_vm(12);
+            app.update_execution_line(cx);
+        });
+    });
+    app.read_with(cx, |app, cx| {
+        let line = |index: usize| source_line_range(source, index).unwrap();
+        let heat = app.heat_decorations.get_ranges(cx);
+        assert!(heat.contains(&line(1)));
+        assert!(heat.contains(&line(2)));
+        assert!(!heat.contains(&line(3)), "skipped nops never execute");
+
+        let arrows = app.dynamic_jump_decorations.get_ranges(cx);
+        assert_eq!(arrows, vec![line(2).start..line(6).end]);
+        assert_eq!(app.dynamic_jump_lanes, 1);
+    });
+
+    cx.update(|_, cx| {
+        app.update(cx, |app, cx| {
+            app.load_program(&program, source).unwrap();
+            app.update_execution_line(cx);
+        });
+    });
+    app.read_with(cx, |app, cx| {
+        assert!(app.heat_decorations.get_ranges(cx).is_empty());
+        assert!(app.dynamic_jump_decorations.get_ranges(cx).is_empty());
     });
 }

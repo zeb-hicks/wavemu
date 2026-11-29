@@ -50,9 +50,14 @@ pub(super) struct JumpArrowColors {
     conditional: Hsla,
     unconditional: Hsla,
     bank_switch: Hsla,
+    dynamic: Hsla,
 }
 
 impl JumpArrowColors {
+    pub(super) fn dynamic(self) -> Hsla {
+        self.dynamic
+    }
+
     pub(super) fn color(self, conditional: bool, switches_bank: bool) -> Hsla {
         if switches_bank {
             self.bank_switch
@@ -87,6 +92,7 @@ impl Palette {
                 conditional: rgb(0xfdb157).into(),
                 unconditional: rgb(0x60a5fa).into(),
                 bank_switch: rgb(0xf44e4e).into(),
+                dynamic: rgb(0xa78bfa).into(),
             },
             radius: theme.radius,
         }
@@ -184,6 +190,7 @@ mod tests {
             conditional: Hsla::from(rgb(0x112233)),
             unconditional: Hsla::from(rgb(0x445566)),
             bank_switch: Hsla::from(rgb(0x778899)),
+            dynamic: Hsla::from(rgb(0xaabbcc)),
         };
 
         assert_eq!(colors.color(true, false), colors.conditional);
@@ -213,5 +220,16 @@ mod tests {
                 "missing syntax style for {token}"
             );
         }
+    }
+}
+
+/// Maps a normalised cycle share to a cool-to-hot colour.
+pub(super) fn heat_color(fraction: f32) -> Hsla {
+    let fraction = fraction.clamp(0., 1.);
+    Hsla {
+        h: (1. - fraction) * 0.6,
+        s: 0.85,
+        l: 0.5,
+        a: 0.65 + fraction * 0.35,
     }
 }
