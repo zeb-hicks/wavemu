@@ -5,12 +5,12 @@ edition = "2024"
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
-dirs = "6"
+dirs = "7.0.0"
 gpui-kit = "0.11.0"
 gpui-kit-assets = "0.11.0"
 meivm2 = { path = "vendor/MeiVM2", default-features = false }
 serde_json = "1"
-waveasm = { git = "https://github.com/zeb-hicks/wave2_assembler", rev = "d874e3174d549c6d17316b292c78e4cc6236fde3" }
+waveasm = { git = "https://github.com/zeb-hicks/wave2_assembler" }
 
 [dev-dependencies]
 gpui-kit = { version = "0.11.0", features = ["test-support"] }
