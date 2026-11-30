@@ -5,8 +5,10 @@ use gpui_kit::{
     MouseMoveEvent, PathBuilder, Pixels, Point, Render, Window, canvas, div, point, prelude::*, px,
     relative, rgb,
 };
+#[cfg(test)]
+use meivm2::SimulationVM;
 
-use crate::app::{ActiveOverlayGrab, WaveApp, move_grabbed_ship, theme::Palette};
+use crate::app::{ActiveOverlayGrab, ShipState, WaveApp, theme::Palette};
 
 const SHIP_LENGTH: f32 = 24.;
 const SHIP_WIDTH: f32 = 14.;
@@ -48,16 +50,7 @@ pub(super) fn render(
     palette: &Palette,
     cx: &mut Context<WaveApp>,
 ) -> impl IntoElement {
-    let mut ships = Vec::new();
-    app.vm.users_apply(|user, user_id| {
-        ships.push(ShipSnapshot {
-            user_id,
-            pos_x: user.ship.phy.pos.x,
-            pos_y: user.ship.phy.pos.y,
-            heading: user.ship.phy.heading * std::f32::consts::TAU,
-            color: user.ship.flight.color,
-        });
-    });
+    let ships = overlay_ship_snapshots(app.core.ship_snapshots());
     let drag = OverlayDrag {
         start: Rc::new(RefCell::new(None)),
     };
@@ -166,7 +159,7 @@ pub(super) fn render(
                         && let Some(pointer_position) = physics_position(event.position, bounds)
                         && let Some(grab) = this.overlay_grab.as_mut()
                     {
-                        if move_grabbed_ship(&mut this.vm, grab, pointer_position) {
+                        if this.core.move_grab(grab, pointer_position) {
                             cx.notify();
                         } else {
                             this.release_overlay_grab();
@@ -255,7 +248,7 @@ pub(super) fn render(
                         let Some(grab) = this.overlay_grab.as_mut() else {
                             return;
                         };
-                        if move_grabbed_ship(&mut this.vm, grab, pointer_position) {
+                        if this.core.move_grab(grab, pointer_position) {
                             cx.notify();
                         } else {
                             this.overlay_grab = None;
@@ -277,6 +270,24 @@ pub(super) fn render(
                     }),
                 ),
         )
+}
+
+fn overlay_ship_snapshots(ships: Vec<ShipState>) -> Vec<ShipSnapshot> {
+    ships
+        .into_iter()
+        .map(|ship| ShipSnapshot {
+            user_id: ship.user_id,
+            pos_x: ship.position.0,
+            pos_y: ship.position.1,
+            heading: ship.heading * std::f32::consts::TAU,
+            color: ship.color,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+fn ship_snapshots(vm: &mut SimulationVM) -> Vec<ShipSnapshot> {
+    overlay_ship_snapshots(crate::app::ship_states(vm))
 }
 
 fn screen_position_for_physics(position: (f32, f32), bounds: Bounds<Pixels>) -> Point<Pixels> {
@@ -388,8 +399,28 @@ mod tests {
 
     use super::{
         ShipSnapshot, canvas_scale, debugged_ship, physics_position, rgb565_overlay_color,
-        screen_position_for_physics, ship_under_pointer, visible_space_fraction,
+        screen_position_for_physics, ship_snapshots, ship_under_pointer, visible_space_fraction,
     };
+
+    #[test]
+    fn snapshots_include_only_spawned_ships_and_use_user_color() {
+        let mut vm = meivm2::SimulationVM::new();
+        vm.make_user(7).set_color(0xff0000);
+        assert!(ship_snapshots(&mut vm).is_empty());
+
+        vm.tick(0);
+        vm.make_user(8);
+        let (_, phy, _) = vm.get_user_and_ship_mut(7).unwrap();
+        phy.pos.x = 123.;
+        phy.pos.y = 456.;
+        phy.heading = 0.25;
+        let ships = ship_snapshots(&mut vm);
+        assert_eq!(ships.len(), 1);
+        assert_eq!(ships[0].user_id, 7);
+        assert_eq!((ships[0].pos_x, ships[0].pos_y), (123., 456.));
+        assert_eq!(ships[0].heading, std::f32::consts::TAU * 0.25);
+        assert_eq!(ships[0].color, 0xf800);
+    }
 
     #[test]
     fn debugged_ship_selects_the_ui_core() {

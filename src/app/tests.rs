@@ -3,6 +3,74 @@ use gpui_kit::base::input::Position;
 use waveasm::assemble;
 
 #[gpui_kit::test]
+fn background_compilation_applies_only_the_latest_source(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        install_theme(cx);
+    });
+    let (app, cx) = cx.add_window_view(WaveApp::new);
+    let source = ".code\nset r0, $1234\nhalt\n";
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.editor.update(cx, |editor, cx| {
+                editor.set_value(".code\ninvalid_instruction\n", window, cx);
+            });
+            app.compile_and_load(cx);
+            app.editor
+                .update(cx, |editor, cx| editor.set_value(source, window, cx));
+            app.compile_and_load(cx);
+            assert!(app.compile_in_flight);
+            assert_eq!(app.queued_compile.as_ref().unwrap().source, source);
+        });
+    });
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.loaded_source.as_deref(), Some(source));
+        assert!(app.status.starts_with("Assembled and loaded"));
+        assert!(!app.compile_in_flight);
+        assert!(app.queued_compile.is_none());
+        assert_eq!(
+            app.core
+                .vm
+                .find_user(USER_ID)
+                .unwrap()
+                .read_priv(0, CODE_START),
+            assemble(source).unwrap().code[0]
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn background_auto_compile_waits_until_the_vm_halts(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        install_theme(cx);
+    });
+    let (app, cx) = cx.add_window_view(WaveApp::new);
+    cx.run_until_parked();
+    let source = ".code\nset r0, $4321\nhalt\n";
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.editor
+                .update(cx, |editor, cx| editor.set_value(source, window, cx));
+            app.core.vm.user_run(USER_ID);
+            app.run_state = VmRunState::Running;
+            app.compile_current_source(false, cx);
+        });
+    });
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| {
+        assert_ne!(app.loaded_source.as_deref(), Some(source));
+        assert!(app.pending_auto_program.is_some());
+    });
+    cx.update(|_, cx| app.update(cx, |app, cx| app.halt(cx)));
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.loaded_source.as_deref(), Some(source));
+        assert!(app.pending_auto_program.is_none());
+    });
+}
+
+#[gpui_kit::test]
 fn skip_delay_ticks_the_simulation_without_executing_the_next_instruction(
     cx: &mut gpui_kit::TestAppContext,
 ) {
@@ -28,8 +96,8 @@ fn skip_delay_ticks_the_simulation_without_executing_the_next_instruction(
 
     cx.update(|window, cx| {
         app.update(cx, |app, cx| {
-            app.vm.make_user(USER_ID).proc.sleep_for = 3;
-            app.vm.make_user(1).proc.sleep_for = 10;
+            app.core.vm.make_user(USER_ID).proc.sleep_for = 3;
+            app.core.vm.make_user(1).proc.sleep_for = 10;
             app.run_generation = 42;
             app.editor
                 .update(cx, |editor, cx| editor.set_value("changed", window, cx));
@@ -43,14 +111,14 @@ fn skip_delay_ticks_the_simulation_without_executing_the_next_instruction(
     cx.simulate_mouse_up(skip, MouseButton::Left, Modifiers::none());
     cx.update(|window, cx| window.draw(cx).clear(cx));
     app.read_with(cx, |app, _| {
-        let local = app.vm.find_user(USER_ID).unwrap();
+        let local = app.core.vm.find_user(USER_ID).unwrap();
         assert_eq!(local.proc.sleep_for, 0);
         assert_eq!(local.proc.ins_ptr.x, CODE_START);
         assert_eq!(local.proc.reg[0].x, 0);
         assert!(!local.proc.is_running);
         assert_eq!(app.run_state, VmRunState::Halted);
         assert_eq!(app.run_generation, 42);
-        assert_eq!(app.vm.find_user(1).unwrap().proc.sleep_for, 7);
+        assert_eq!(app.core.vm.find_user(1).unwrap().proc.sleep_for, 7);
     });
     assert!(cx.debug_bounds("skip-delay").is_none());
 }
@@ -68,10 +136,10 @@ fn skip_delay_preserves_running_state_and_alt_click_only_clears_local_delay(
     let (app, cx) = cx.add_window_view(WaveApp::new);
     cx.update(|window, cx| {
         app.update(cx, |app, cx| {
-            app.vm.user_run(USER_ID);
+            app.core.vm.user_run(USER_ID);
             app.run_state = VmRunState::Running;
-            app.vm.make_user(USER_ID).proc.sleep_for = 2;
-            app.vm.make_user(1).proc.sleep_for = 10;
+            app.core.vm.make_user(USER_ID).proc.sleep_for = 2;
+            app.core.vm.make_user(1).proc.sleep_for = 10;
             app.run_generation = 42;
             cx.notify();
         });
@@ -84,14 +152,14 @@ fn skip_delay_preserves_running_state_and_alt_click_only_clears_local_delay(
     app.read_with(cx, |app, _| {
         assert_eq!(app.run_state, VmRunState::Running);
         assert_eq!(app.run_generation, 42);
-        assert!(app.vm.find_user(USER_ID).unwrap().proc.is_running);
-        assert_eq!(app.vm.find_user(USER_ID).unwrap().proc.sleep_for, 0);
-        assert_eq!(app.vm.find_user(1).unwrap().proc.sleep_for, 8);
+        assert!(app.core.vm.find_user(USER_ID).unwrap().proc.is_running);
+        assert_eq!(app.core.vm.find_user(USER_ID).unwrap().proc.sleep_for, 0);
+        assert_eq!(app.core.vm.find_user(1).unwrap().proc.sleep_for, 8);
     });
 
     cx.update(|window, cx| {
         app.update(cx, |app, cx| {
-            app.vm.make_user(USER_ID).proc.sleep_for = 4;
+            app.core.vm.make_user(USER_ID).proc.sleep_for = 4;
             cx.notify();
         });
         window.refresh();
@@ -107,9 +175,9 @@ fn skip_delay_preserves_running_state_and_alt_click_only_clears_local_delay(
     app.read_with(cx, |app, _| {
         assert_eq!(app.run_state, VmRunState::Running);
         assert_eq!(app.run_generation, 42);
-        assert!(app.vm.find_user(USER_ID).unwrap().proc.is_running);
-        assert_eq!(app.vm.find_user(USER_ID).unwrap().proc.sleep_for, 0);
-        assert_eq!(app.vm.find_user(1).unwrap().proc.sleep_for, 8);
+        assert!(app.core.vm.find_user(USER_ID).unwrap().proc.is_running);
+        assert_eq!(app.core.vm.find_user(USER_ID).unwrap().proc.sleep_for, 0);
+        assert_eq!(app.core.vm.find_user(1).unwrap().proc.sleep_for, 8);
     });
 }
 
@@ -122,11 +190,11 @@ fn skip_delay_preserves_a_stopped_breakpoint_state(cx: &mut gpui_kit::TestAppCon
     let (app, cx) = cx.add_window_view(WaveApp::new);
     cx.update(|_, cx| {
         app.update(cx, |app, cx| {
-            app.vm.make_user(USER_ID).proc.sleep_for = 2;
+            app.core.vm.make_user(USER_ID).proc.sleep_for = 2;
             app.run_state = VmRunState::Breakpoint(CODE_START);
             app.skip_execution_delay(false, cx);
             assert_eq!(app.run_state, VmRunState::Breakpoint(CODE_START));
-            let local = app.vm.find_user(USER_ID).unwrap();
+            let local = app.core.vm.find_user(USER_ID).unwrap();
             assert_eq!(local.proc.sleep_for, 0);
             assert!(!local.proc.is_running);
 
@@ -146,11 +214,11 @@ fn skip_delay_handles_a_maximum_sleep_instruction_delay(cx: &mut gpui_kit::TestA
     let (app, cx) = cx.add_window_view(WaveApp::new);
     cx.update(|_, cx| {
         app.update(cx, |app, cx| {
-            let local = app.vm.make_user(USER_ID);
+            let local = app.core.vm.make_user(USER_ID);
             local.proc.ins_ptr.x = CODE_START;
             local.proc.sleep_for = u16::MAX.into();
             app.skip_execution_delay(false, cx);
-            let local = app.vm.find_user(USER_ID).unwrap();
+            let local = app.core.vm.find_user(USER_ID).unwrap();
             assert_eq!(local.proc.sleep_for, 0);
             assert_eq!(local.proc.ins_ptr.x, CODE_START);
             assert!(!local.proc.is_running);
@@ -184,13 +252,39 @@ fn preview_users_load_and_run_the_boid_program() {
 }
 
 #[test]
+fn overlay_grab_requires_a_spawned_ship() {
+    let mut vm = SimulationVM::new();
+    vm.make_user(7);
+    let mut grab = ActiveOverlayGrab::new(7, (0., 0.), (0., 0.));
+    assert!(!move_grabbed_ship(&mut vm, &mut grab, (10., 20.)));
+    apply_overlay_spring(&mut vm, &grab);
+    step_overlay_spring(&mut vm, &grab, 0.01);
+    release_grabbed_ship(&mut vm, &grab);
+    assert!(vm.get_user_and_ship(7).is_none());
+
+    vm.tick(0);
+    let (_, phy, _) = vm.get_user_and_ship_mut(7).unwrap();
+    phy.pos.x = 0.;
+    phy.pos.y = 0.;
+    assert!(move_grabbed_ship(&mut vm, &mut grab, (10., 20.)));
+    apply_overlay_spring(&mut vm, &grab);
+    let (_, phy, _) = vm.get_user_and_ship(7).unwrap();
+    assert!(phy.accel.x > 0. && phy.accel.y > 0.);
+    release_grabbed_ship(&mut vm, &grab);
+    let (_, phy, _) = vm.get_user_and_ship(7).unwrap();
+    assert_eq!((phy.accel.x, phy.accel.y), (0., 0.));
+}
+
+#[test]
 fn running_vm_spring_stays_bounded_at_long_extension() {
     let mut vm = SimulationVM::new();
-    let user = vm.make_user(7);
-    user.ship.phy.pos.x = 0.;
-    user.ship.phy.pos.y = 0.;
-    user.ship.phy.vel.x = 0.;
-    user.ship.phy.vel.y = 0.;
+    vm.make_user(7);
+    vm.tick(0);
+    let (_, phy, _) = vm.get_user_and_ship_mut(7).unwrap();
+    phy.pos.x = 0.;
+    phy.pos.y = 0.;
+    phy.vel.x = 0.;
+    phy.vel.y = 0.;
     let mut grab = ActiveOverlayGrab::new(7, (0., 0.), (0., 0.));
     grab.position = (5000., 0.);
 
@@ -198,7 +292,7 @@ fn running_vm_spring_stays_bounded_at_long_extension() {
         vm.tick(256);
         apply_overlay_spring(&mut vm, &grab);
 
-        let phy = &vm.find_user(7).unwrap().ship.phy;
+        let (_, phy, _) = vm.get_user_and_ship(7).unwrap();
         assert!(phy.pos.x.is_finite() && phy.pos.y.is_finite());
         assert!(phy.vel.length() <= MAX_GRAB_SPEED);
     }
@@ -278,38 +372,38 @@ fn boid_example_queries_signatures_and_uses_forward_engine_only() {
     }
     vm.user_restart(USER_ID);
 
+    vm.make_user(1);
+    vm.tick(0);
     {
-        let own = vm.make_user(USER_ID);
-        own.eid = 1;
-        own.ship.phy.pos = meivm2::vectormath::Point2::new(100.0, 100.0);
-        own.ship.phy.vel = meivm2::vectormath::Point2::default();
-        own.ship.phy.heading = 0.0;
-        own.ship.phy.spin = 0.0;
+        let (_, phy, _) = vm.get_user_and_ship_mut(USER_ID).unwrap();
+        phy.pos = meivm2::vectormath::Point2::new(100.0, 100.0);
+        phy.vel = meivm2::vectormath::Point2::default();
+        phy.heading = 0.0;
+        phy.spin = 0.0;
     }
     {
-        let contact = vm.make_user(1);
-        contact.eid = 0x0012_3456;
-        contact.ship.phy.pos = meivm2::vectormath::Point2::new(200.0, 100.0);
-        contact.ship.phy.vel = meivm2::vectormath::Point2::default();
-        contact.ship.phy.heading = 0.0;
-        contact.ship.phy.spin = 0.0;
+        let (_, phy, _) = vm.get_user_and_ship_mut(1).unwrap();
+        phy.pos = meivm2::vectormath::Point2::new(200.0, 100.0);
+        phy.vel = meivm2::vectormath::Point2::default();
+        phy.heading = 0.0;
+        phy.spin = 0.0;
     }
+    let contact_eid = vm.find_user(1).unwrap().eid;
 
     vm.user_run(USER_ID);
     for _ in 0..2000 {
         vm.tick(1);
-        if vm.find_user(USER_ID).unwrap().ship.flight.req_heading != 0 {
+        if vm.find_user(USER_ID).unwrap().flight.req_heading != 0 {
             break;
         }
     }
 
     let own = vm.find_user(USER_ID).unwrap();
-    assert_ne!(own.ship.flight.req_heading, 0);
+    assert_ne!(own.flight.req_heading, 0);
     let turn_delta = own
-        .ship
         .flight
         .req_heading
-        .wrapping_sub(own.ship.flight.current_compass)
+        .wrapping_sub(own.flight.current_compass)
         & 0x7fff;
     assert!(turn_delta > 0 && turn_delta <= 0x0100);
 
@@ -317,17 +411,17 @@ fn boid_example_queries_signatures_and_uses_forward_engine_only() {
     for _ in 0..2000 {
         vm.tick(1);
         let own = vm.find_user(USER_ID).unwrap();
-        saw_signature_target |= own.ship.nav.target_select == 3
-            && own.ship.nav.target_id_1 == 1
-            && own.ship.nav.target_id_2 == 0x3456
-            && own.ship.nav.target_id_3 == 0x0012;
+        saw_signature_target |= own.nav.target_select == 3
+            && own.nav.target_id_1 == 1
+            && own.nav.target_id_2 == contact_eid as u16
+            && own.nav.target_id_3 == (contact_eid >> 16) as u16;
     }
 
     let own = vm.find_user(USER_ID).unwrap();
-    assert_eq!(own.ship.flight.engine, 0x0032);
-    assert_eq!(own.ship.flight.req_vel_x, 0);
-    assert!(own.ship.flight.req_vel_y >= 0x0300);
-    assert!(own.ship.phy.vel.length() > 0.);
+    assert_eq!(own.flight.engine, 0x0032);
+    assert_eq!(own.flight.req_vel_x, 0);
+    assert!(own.flight.req_vel_y >= 0x0300);
+    assert!(vm.get_user_and_ship(USER_ID).unwrap().1.vel.length() > 0.);
     assert!(saw_signature_target);
 }
 
@@ -972,7 +1066,7 @@ fn memory_inspection_is_read_only_and_respects_banks_and_module_mapping() {
     let user = vm.make_user(USER_ID);
     user.proc.bank1_select = 0x10;
     user.proc.mod_selects[0] = 0x4000;
-    user.ship.flight.req_vel_x = 0x1234;
+    user.flight.req_vel_x = 0x1234;
     user.write_priv(0, 0x100, 0xabcd);
     user.write_priv(0, 0x800, 0x1234);
     user.write_priv(0, 0xfff, 0x5678);
@@ -992,7 +1086,7 @@ fn memory_inspection_is_read_only_and_respects_banks_and_module_mapping() {
     let user = vm.find_user(USER_ID).unwrap();
     assert_eq!(user.proc.bank1_select, 0x10);
     assert_eq!(user.mem_blocks.len(), block_count);
-    assert_eq!(user.ship.flight.req_vel_x, 0x1234);
+    assert_eq!(user.flight.req_vel_x, 0x1234);
 
     vm.find_user_mut(USER_ID).unwrap().proc.mod_selects[0] = 0x4050;
     assert_eq!(memory::value(&vm, 0x324, 0), Some(0));
@@ -1008,7 +1102,7 @@ fn volatile_memory_is_painted_and_updates(cx: &mut gpui_kit::TestAppContext) {
     cx.update(|window, cx| {
         app.update(cx, |app, cx| {
             app.memory_view.expanded = [false, false, false, false, false, true, false];
-            app.vm.make_user(USER_ID).write_priv(0, 0x800, 0x1234);
+            app.core.vm.make_user(USER_ID).write_priv(0, 0x800, 0x1234);
             app.workspace.show(ui::DockView::Memory, window, cx);
         });
         window.draw(cx).clear(cx);
@@ -1023,7 +1117,7 @@ fn volatile_memory_is_painted_and_updates(cx: &mut gpui_kit::TestAppContext) {
     });
     cx.update(|window, cx| {
         app.update(cx, |app, cx| {
-            app.vm.make_user(USER_ID).write_priv(0, 0x800, 0x5678);
+            app.core.vm.make_user(USER_ID).write_priv(0, 0x800, 0x5678);
             cx.notify();
         });
         window.refresh();
@@ -1059,6 +1153,58 @@ fn memory_reveal_expands_sections_and_selects_the_correct_bank() {
 }
 
 #[gpui_kit::test]
+fn running_memory_rows_reject_old_bank_jobs_and_halt_exactly(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        install_theme(cx);
+    });
+    let (app, cx) = cx.add_window_view(WaveApp::new);
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            let user = app.core.vm.make_user(USER_ID);
+            user.proc.bank1_select = 0x10;
+            user.write_priv(0, 0x180, 1);
+            user.proc.bank1_select = 0x11;
+            user.write_priv(0, 0x1a0, 2);
+            user.proc.bank1_select = 0x10;
+            app.memory_view.expanded = [false, false, true, false, false, false, false];
+            app.run_state = VmRunState::Running;
+            app.workspace.show(ui::DockView::Memory, window, cx);
+        });
+        window.draw(cx).clear(cx);
+        app.update(cx, |app, cx| {
+            app.memory_view.bank_override = Some(0x11);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    app.read_with(cx, |app, _| {
+        assert!(app.memory_view.rows().contains(&memory::Row::Words(0x1a0)));
+        assert!(!app.memory_view.rows().contains(&memory::Row::Words(0x180)));
+    });
+
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.memory_view.bank_override = Some(0x10);
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+        app.update(cx, |app, cx| app.halt(cx));
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    app.read_with(cx, |app, _| {
+        assert!(app.memory_view.rows().contains(&memory::Row::Words(0x180)));
+        assert!(!app.memory_view.rows().contains(&memory::Row::Words(0x1a0)));
+    });
+}
+
+#[gpui_kit::test]
 fn memory_table_virtualizes_and_scrolls_to_the_last_row(cx: &mut gpui_kit::TestAppContext) {
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -1068,7 +1214,7 @@ fn memory_table_virtualizes_and_scrolls_to_the_last_row(cx: &mut gpui_kit::TestA
     cx.update(|window, cx| {
         app.update(cx, |app, cx| {
             app.memory_view.expanded.fill(true);
-            let user = app.vm.find_user_mut(USER_ID).unwrap();
+            let user = app.core.vm.find_user_mut(USER_ID).unwrap();
             user.proc.bank1_select = MEM_BLOCK_START as u16;
             for address in (0x100..0x300).step_by(4) {
                 user.write_priv(0, address, 1);
@@ -1168,7 +1314,8 @@ fn memory_paints_latest_vm_value_on_the_next_update(cx: &mut gpui_kit::TestAppCo
     cx.update(|window, cx| {
         app.update(cx, |app, cx| {
             app.workspace.show(ui::DockView::Memory, window, cx);
-            app.vm
+            app.core
+                .vm
                 .find_user_mut(USER_ID)
                 .unwrap()
                 .write_priv(0, 0x00, 0x1234);
@@ -1186,7 +1333,8 @@ fn memory_paints_latest_vm_value_on_the_next_update(cx: &mut gpui_kit::TestAppCo
     });
     cx.update(|window, cx| {
         app.update(cx, |app, cx| {
-            app.vm
+            app.core
+                .vm
                 .find_user_mut(USER_ID)
                 .unwrap()
                 .write_priv(0, 0x00, 0xabcd);
@@ -1225,7 +1373,7 @@ fn memory_scroll_anchors_visible_row_when_blank_runs_change(cx: &mut gpui_kit::T
     cx.update(|window, cx| {
         app.update(cx, |app, cx| {
             app.memory_view.expanded = [false, true, true, false, false, false, false];
-            let user = app.vm.find_user_mut(USER_ID).unwrap();
+            let user = app.core.vm.find_user_mut(USER_ID).unwrap();
             user.proc.bank1_select = MEM_BLOCK_START as u16;
             user.write_priv(0, 0x40, 1);
             for address in (0x100..0x300).step_by(4) {
@@ -1252,7 +1400,8 @@ fn memory_scroll_anchors_visible_row_when_blank_runs_change(cx: &mut gpui_kit::T
         window.refresh();
         window.draw(cx).clear(cx);
         app.update(cx, |app, cx| {
-            app.vm
+            app.core
+                .vm
                 .find_user_mut(USER_ID)
                 .unwrap()
                 .write_priv(0, 0xc0, 1);
@@ -1286,7 +1435,7 @@ fn memory_scroll_anchors_a_row_as_an_interior_run_folds_and_unfolds(
     cx.update(|window, cx| {
         app.update(cx, |app, cx| {
             app.memory_view.expanded = [false, false, true, false, false, false, false];
-            let user = app.vm.find_user_mut(USER_ID).unwrap();
+            let user = app.core.vm.find_user_mut(USER_ID).unwrap();
             user.proc.bank1_select = MEM_BLOCK_START as u16;
             for address in (0x100..0x300).step_by(4) {
                 user.write_priv(0, address, 1);
@@ -1311,7 +1460,7 @@ fn memory_scroll_anchors_a_row_as_an_interior_run_folds_and_unfolds(
         window.refresh();
         window.draw(cx).clear(cx);
         app.update(cx, |app, cx| {
-            let user = app.vm.find_user_mut(USER_ID).unwrap();
+            let user = app.core.vm.find_user_mut(USER_ID).unwrap();
             for address in (0x200..0x210).step_by(4) {
                 user.write_priv(0, address, 0);
             }
@@ -1332,7 +1481,8 @@ fn memory_scroll_anchors_a_row_as_an_interior_run_folds_and_unfolds(
     });
     cx.update(|window, cx| {
         app.update(cx, |app, cx| {
-            app.vm
+            app.core
+                .vm
                 .find_user_mut(USER_ID)
                 .unwrap()
                 .write_priv(0, 0x208, 1);
@@ -1385,7 +1535,7 @@ fn source_navigation_reveals_mapped_zero_rows(cx: &mut gpui_kit::TestAppContext)
         let top = px(index as f32 * memory::ROW_HEIGHT) + app.memory_view.scroll.offset().y;
         assert!(top >= px(0.) && top < app.memory_view.scroll.bounds().size.height);
         assert_eq!(
-            memory::value(&app.vm, 0x10, app.memory_view.bank(0)),
+            memory::value(&app.core.vm, 0x10, app.memory_view.bank(0)),
             Some(0)
         );
         assert_eq!(app.memory_view.pending_reveal, None);
@@ -1674,7 +1824,7 @@ fn memory_bank_controls_do_not_change_the_vm_bank(cx: &mut gpui_kit::TestAppCont
     let program = assemble(".code\nhalt\n.bank 0\nset r0, $1234\nhalt\n").unwrap();
     cx.update(|window, cx| {
         app.update(cx, |app, cx| {
-            load_program_into_user(&mut app.vm, USER_ID, &program).unwrap();
+            load_program_into_user(&mut app.core.vm, USER_ID, &program).unwrap();
             app.memory_view.expanded[0] = false;
             app.memory_view.expanded[1] = false;
             app.workspace.show(ui::DockView::Memory, window, cx);
@@ -1683,7 +1833,7 @@ fn memory_bank_controls_do_not_change_the_vm_bank(cx: &mut gpui_kit::TestAppCont
         window.draw(cx).clear(cx);
     });
     app.read_with(cx, |app, _| {
-        assert_eq!(app.vm.find_user(USER_ID).unwrap().proc.bank1_select, 0);
+        assert_eq!(app.core.vm.find_user(USER_ID).unwrap().proc.bank1_select, 0);
         assert_eq!(app.memory_view.bank_override, None);
         assert_eq!(app.memory_view.bank(0), 0);
     });
@@ -1693,7 +1843,7 @@ fn memory_bank_controls_do_not_change_the_vm_bank(cx: &mut gpui_kit::TestAppCont
     cx.update(|window, cx| window.draw(cx).clear(cx));
     app.read_with(cx, |app, _| {
         assert_eq!(app.memory_view.bank_override, Some(MEM_BLOCK_START as u16));
-        assert_eq!(app.vm.find_user(USER_ID).unwrap().proc.bank1_select, 0);
+        assert_eq!(app.core.vm.find_user(USER_ID).unwrap().proc.bank1_select, 0);
     });
     let follow = cx.debug_bounds("memory-bank-follow").unwrap().center();
     cx.simulate_mouse_down(follow, MouseButton::Left, Modifiers::none());
@@ -2354,21 +2504,27 @@ fn flocking_example_aligns_a_flock_with_forward_thrust_only() {
         (state >> 33) as f32 / (1_u64 << 31) as f32
     };
     for id in 1..=SHIPS {
-        let ship = vm.make_user(id);
-        ship.eid = 0x100 + id as u32;
-        ship.ship.phy.pos = Point2::new(700. + random() * 500., 300. + random() * 300.);
+        vm.make_user(id);
+    }
+    vm.tick(0);
+    let entity_ids: std::collections::BTreeMap<_, _> = (1..=SHIPS)
+        .map(|id| (id, vm.find_user(id).unwrap().eid))
+        .collect();
+    for id in 1..=SHIPS {
+        let (_, phy, _) = vm.get_user_and_ship_mut(id).unwrap();
+        phy.pos = Point2::new(700. + random() * 500., 300. + random() * 300.);
         let angle = random() * std::f32::consts::TAU;
         let speed = 10. + random() * 60.;
-        ship.ship.phy.vel = Point2::new(angle.cos() * speed, angle.sin() * speed);
-        ship.ship.phy.heading = random();
-        ship.ship.phy.spin = random() * 4. - 2.;
+        phy.vel = Point2::new(angle.cos() * speed, angle.sin() * speed);
+        phy.heading = random();
+        phy.spin = random() * 4. - 2.;
         load_program_into_user(&mut vm, id, &program).unwrap();
         vm.user_run(id);
     }
 
     let polarization = |vm: &SimulationVM| {
         let (x, y) = (1..=SHIPS)
-            .map(|id| vm.find_user(id).unwrap().ship.phy.vel)
+            .map(|id| vm.get_user_and_ship(id).unwrap().1.vel)
             .fold((0., 0.), |(x, y), vel| {
                 let length = vel.length().max(f32::EPSILON);
                 (x + vel.x / length, y + vel.y / length)
@@ -2383,18 +2539,11 @@ fn flocking_example_aligns_a_flock_with_forward_thrust_only() {
         vm.tick(160);
         for id in 1..=SHIPS {
             let ship = vm.find_user(id).unwrap();
-            assert_eq!(
-                ship.ship.flight.req_vel_x, 0,
-                "ship {id} used a side thruster"
-            );
-            assert!(
-                matches!(ship.ship.flight.engine, 0 | 0x32),
-                "ship {id} engines"
-            );
-            if ship.ship.nav.target_select == 3 && ship.ship.nav.target_id_1 == 1 {
+            assert_eq!(ship.flight.req_vel_x, 0, "ship {id} used a side thruster");
+            assert!(matches!(ship.flight.engine, 0 | 0x32), "ship {id} engines");
+            if ship.nav.target_select == 3 && ship.nav.target_id_1 == 1 {
                 queried_contacts.insert((
-                    u32::from(ship.ship.nav.target_id_3) << 16
-                        | u32::from(ship.ship.nav.target_id_2),
+                    u32::from(ship.nav.target_id_3) << 16 | u32::from(ship.nav.target_id_2),
                     id,
                 ));
             }
@@ -2402,12 +2551,12 @@ fn flocking_example_aligns_a_flock_with_forward_thrust_only() {
     }
 
     assert!(queried_contacts.iter().all(|(eid, id)| {
-        (0x101..=0x100 + SHIPS as u32).contains(eid) && *eid != 0x100 + *id as u32
+        entity_ids.values().any(|candidate| candidate == eid) && *eid != entity_ids[id]
     }));
     assert!(queried_contacts.len() > SHIPS as usize);
     assert!(polarization(&vm) > 0.85, "initial {initial_polarization}");
     let mean_speed = (1..=SHIPS)
-        .map(|id| vm.find_user(id).unwrap().ship.phy.vel.length())
+        .map(|id| vm.get_user_and_ship(id).unwrap().1.vel.length())
         .sum::<f32>()
         / SHIPS as f32;
     assert!(
@@ -2435,7 +2584,7 @@ fn flocking_example_loads_with_source_mapping(cx: &mut gpui_kit::TestAppContext)
         window.draw(cx).clear(cx);
     });
     app.read_with(cx, |app, _| {
-        let user = app.vm.find_user(USER_ID).unwrap();
+        let user = app.core.vm.find_user(USER_ID).unwrap();
         assert_eq!(user.mem_blocks.len(), 4);
         assert_eq!(user.proc.ins_ptr.x, CODE_START);
     });
@@ -2456,14 +2605,18 @@ fn profiling_draws_heat_and_computed_jump_destinations(cx: &mut gpui_kit::TestAp
                 .update(cx, |editor, cx| editor.set_value(source, window, cx));
             app.load_program(&program, source).unwrap();
             app.program = Some(program.clone());
-            app.vm.user_run(USER_ID);
-            app.tick_vm(12);
+            app.core.vm.user_run(USER_ID);
+            app.tick_vm(4);
+            app.update_execution_line(cx);
+            app.tick_vm(8);
             app.update_execution_line(cx);
         });
     });
+    cx.run_until_parked();
     app.read_with(cx, |app, cx| {
         let line = |index: usize| source_line_range(source, index).unwrap();
         let heat = app.heat_decorations.get_ranges(cx);
+        assert_eq!(app.drawn_profile_revision, app.core.profile.revision());
         assert!(heat.contains(&line(1)));
         assert!(heat.contains(&line(2)));
         assert!(!heat.contains(&line(3)), "skipped nops never execute");
@@ -2475,10 +2628,13 @@ fn profiling_draws_heat_and_computed_jump_destinations(cx: &mut gpui_kit::TestAp
 
     cx.update(|_, cx| {
         app.update(cx, |app, cx| {
+            app.tick_vm(1);
+            app.update_execution_line(cx);
             app.load_program(&program, source).unwrap();
             app.update_execution_line(cx);
         });
     });
+    cx.run_until_parked();
     app.read_with(cx, |app, cx| {
         assert!(app.heat_decorations.get_ranges(cx).is_empty());
         assert!(app.dynamic_jump_decorations.get_ranges(cx).is_empty());

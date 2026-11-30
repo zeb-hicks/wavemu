@@ -2,9 +2,9 @@ use gpui_kit::{
     Context, Div, Hsla, IntoElement, MouseButton, PathBuilder, Window, canvas, div, point,
     prelude::*, px,
 };
-use meivm2::{RadModule, SimulationVM, VMAccessPriv};
+use meivm2::RadModule;
 
-use crate::app::{CODE_START, WaveApp, theme::Palette};
+use crate::app::{WaveApp, theme::Palette};
 
 use super::components::{VectorGrouping, label, panel, vector_register};
 use super::overlay::rgb565_overlay_color;
@@ -18,19 +18,15 @@ const MAX_ROTATION_SWEEP: f32 = std::f32::consts::TAU * 0.8;
 const ROTATION_SPEED_HALVING_STEP: f32 = 256.;
 
 pub(super) fn cpu_panel(app: &mut WaveApp, palette: &Palette) -> Div {
-    let instruction = next_instruction(&mut app.vm).unwrap_or_else(|| "unavailable".to_owned());
-    let (pc, current_word) = if let Some(user) = app.vm.find_user(crate::app::USER_ID) {
-        let proc = &user.proc;
-        let pc = proc.ins_ptr.x;
-        (pc, user.read_priv(0, pc))
-    } else {
-        (CODE_START, 0)
-    };
+    let snapshot = app.core.cpu_snapshot();
+    let instruction = snapshot
+        .next_instruction
+        .unwrap_or_else(|| "unavailable".to_owned());
 
     panel(palette)
-        .child(label(&format!("PC  0x{pc:04X}"), false, palette))
+        .child(label(&format!("PC  0x{:04X}", snapshot.pc), false, palette))
         .child(label(
-            &format!("NEXT  0x{current_word:04X}  {instruction}"),
+            &format!("NEXT  0x{:04X}  {instruction}", snapshot.word),
             false,
             palette,
         ))
@@ -49,12 +45,11 @@ fn register_grid(app: &mut WaveApp, palette: &Palette) -> Div {
 }
 
 fn register_elements(app: &mut WaveApp, palette: &Palette) -> Vec<Div> {
-    let Some(user) = app.vm.find_user(crate::app::USER_ID) else {
+    let Some(snapshot) = app.core.cpu_snapshot().registers else {
         return vec![label("No CPU state yet", false, palette)];
     };
-    let proc = &user.proc;
     let mut registers = Vec::with_capacity(16);
-    registers.extend(proc.cval.iter().enumerate().map(|(index, reg)| {
+    registers.extend(snapshot.constants.iter().enumerate().map(|(index, reg)| {
         vector_register(
             Some(&format!("C{index}")),
             [reg.x, reg.y, reg.z, reg.w],
@@ -62,7 +57,7 @@ fn register_elements(app: &mut WaveApp, palette: &Palette) -> Vec<Div> {
             palette,
         )
     }));
-    registers.extend(proc.reg.iter().enumerate().map(|(index, reg)| {
+    registers.extend(snapshot.general.iter().enumerate().map(|(index, reg)| {
         vector_register(
             Some(&format!("R{index}")),
             [reg.x, reg.y, reg.z, reg.w],
@@ -73,10 +68,10 @@ fn register_elements(app: &mut WaveApp, palette: &Palette) -> Vec<Div> {
     registers.push(vector_register(
         Some("RI"),
         [
-            proc.ins_ptr.x,
-            proc.ins_ptr.y,
-            proc.ins_ptr.z,
-            proc.ins_ptr.w,
+            snapshot.instruction.x,
+            snapshot.instruction.y,
+            snapshot.instruction.z,
+            snapshot.instruction.w,
         ],
         VectorGrouping::Words,
         palette,
@@ -85,32 +80,33 @@ fn register_elements(app: &mut WaveApp, palette: &Palette) -> Vec<Div> {
 }
 
 pub(super) fn ship_panel(app: &mut WaveApp, palette: &Palette, cx: &mut Context<WaveApp>) -> Div {
-    let mut entity_positions = Vec::new();
-    app.vm.users_apply(|candidate, _| {
-        entity_positions.push((
-            candidate.eid,
-            (candidate.ship.phy.pos.x, candidate.ship.phy.pos.y),
-        ));
-    });
+    let ships = app.core.ship_snapshots();
+    let entity_positions: Vec<_> = ships
+        .iter()
+        .map(|ship| (ship.entity_id, ship.position))
+        .collect();
 
-    let Some(user) = app.vm.find_user(crate::app::USER_ID) else {
+    let Some(ship) = ships
+        .iter()
+        .find(|ship| ship.user_id == crate::app::USER_ID)
+    else {
         return panel(palette).child(label("No ship state yet", false, palette));
     };
 
-    let ship = &user.ship;
-    let radar_contacts = radar_contacts(
-        &ship.rad,
-        (ship.phy.pos.x, ship.phy.pos.y),
-        &entity_positions,
-    );
+    let radar = RadModule {
+        number_scan_returns: ship.radar_count,
+        scans: ship.radar_scans,
+        ..Default::default()
+    };
+    let radar_contacts = radar_contacts(&radar, ship.position, &entity_positions);
 
     panel(palette).child(ship_hud(
-        ship.phy.heading,
-        (ship.phy.vel.x, ship.phy.vel.y),
-        (ship.phy.accel.x, ship.phy.accel.y),
-        ship.flight.color,
-        ship.flight.engine,
-        ship.flight.req_heading,
+        ship.heading,
+        ship.velocity,
+        ship.acceleration,
+        ship.color,
+        ship.engine,
+        ship.requested_heading,
         &radar_contacts,
         app.show_velocity_vector,
         app.show_heading_visualization,
@@ -712,13 +708,6 @@ fn status_indicator(name: &'static str, active: bool, palette: &Palette) -> Div 
             palette.border
         }))
         .child(name)
-}
-
-fn next_instruction(vm: &mut SimulationVM) -> Option<String> {
-    vm.threads()
-        .next()?
-        .rsplit_once(": ")
-        .map(|(_, instruction)| instruction.to_owned())
 }
 
 fn exponential_scale(value: f32, max_value: f32, max_radius: f32, input_step: f32) -> f32 {

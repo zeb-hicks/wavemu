@@ -1,8 +1,10 @@
 use std::{
     collections::{BTreeSet, VecDeque, hash_map::RandomState},
     hash::{BuildHasher, Hash, Hasher},
+    ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -19,7 +21,7 @@ use gpui_kit::{
 };
 use meivm2::{
     MEM_BLOCK_END, MEM_BLOCK_START, MEM_BLOCK_WORDS, MEM_PRIV_NVT_END, MemoryBlock, SimulationVM,
-    VMAccessPriv,
+    VMAccessPriv, register::VMRegister,
 };
 use waveasm::{AssembledProgram, AssemblyDiagnostic, assemble, assemble_with_diagnostics};
 
@@ -75,6 +77,242 @@ enum VmRunState {
     Breakpoint(u16),
 }
 
+struct CompiledSource {
+    program: AssembledProgram,
+    regions: Vec<Option<CodeRegion>>,
+    jumps: Vec<source_map::LabelledJump>,
+    mapping: Result<(u16, Vec<source_map::MappedWord>), String>,
+}
+
+enum CompileResult {
+    Compiled(CompiledSource),
+    Diagnostics(Vec<AssemblyDiagnostic>),
+    Error(String),
+}
+
+struct CompileRequest {
+    generation: u64,
+    source: String,
+    load_while_running: bool,
+}
+
+struct VmCore {
+    vm: Box<SimulationVM>,
+    profile: profile::Profile,
+    executing_instruction: Option<CodeAddress>,
+}
+
+#[derive(Clone)]
+struct CpuRegisters {
+    constants: [VMRegister; 8],
+    general: [VMRegister; 7],
+    instruction: VMRegister,
+}
+
+#[derive(Clone)]
+struct CpuSnapshot {
+    pc: u16,
+    word: u16,
+    next_instruction: Option<String>,
+    registers: Option<CpuRegisters>,
+}
+
+#[derive(Clone)]
+struct ShipState {
+    user_id: u64,
+    entity_id: u32,
+    position: (f32, f32),
+    velocity: (f32, f32),
+    acceleration: (f32, f32),
+    heading: f32,
+    color: u16,
+    engine: u16,
+    requested_heading: u16,
+    radar_count: u16,
+    radar_scans: [(u16, u16, u32); 6],
+}
+
+impl VmCore {
+    fn new() -> Self {
+        Self {
+            vm: SimulationVM::new(),
+            profile: profile::Profile::default(),
+            executing_instruction: None,
+        }
+    }
+
+    fn tick(&mut self, tick_count: usize, grab: Option<ActiveOverlayGrab>) {
+        if let Some(user) = self.vm.find_user_mut(USER_ID) {
+            user.proc.pc_history.enabled = true;
+        }
+        self.vm.tick(tick_count);
+        if let Some(user) = self.vm.find_user_mut(USER_ID) {
+            for &sample in &user.proc.pc_history.samples {
+                self.profile.record(sample);
+            }
+        }
+        if let Some(grab) = grab {
+            apply_overlay_spring(&mut self.vm, &grab);
+        }
+        self.executing_instruction = current_instruction_location(&self.vm);
+    }
+
+    fn cpu_snapshot(&mut self) -> CpuSnapshot {
+        let next_instruction = self
+            .vm
+            .threads()
+            .next()
+            .and_then(|line| line.rsplit_once(": ").map(|(_, text)| text.to_owned()));
+        let Some(user) = self.vm.find_user(USER_ID) else {
+            return CpuSnapshot {
+                pc: CODE_START,
+                word: 0,
+                next_instruction,
+                registers: None,
+            };
+        };
+        let proc = &user.proc;
+        CpuSnapshot {
+            pc: proc.ins_ptr.x,
+            word: user.read_priv(0, proc.ins_ptr.x),
+            next_instruction,
+            registers: Some(CpuRegisters {
+                constants: proc.cval,
+                general: proc.reg,
+                instruction: proc.ins_ptr,
+            }),
+        }
+    }
+
+    fn ship_snapshots(&mut self) -> Vec<ShipState> {
+        ship_states(&mut self.vm)
+    }
+
+    fn memory_snapshot(
+        &self,
+        expanded: [bool; memory::SECTIONS.len()],
+        bank: u16,
+    ) -> memory::MemorySnapshot {
+        memory::MemorySnapshot::capture(&self.vm, expanded, bank)
+    }
+
+    fn active_bank(&self) -> Option<u16> {
+        self.vm
+            .find_user(USER_ID)
+            .map(|user| user.proc.bank1_select)
+    }
+
+    fn next_location(&self) -> Option<CodeAddress> {
+        self.vm
+            .find_user(USER_ID)
+            .map(|user| code_address(user.proc.ins_ptr.x, user.proc.bank1_select))
+    }
+
+    fn executing_location(&self) -> Option<CodeAddress> {
+        self.executing_instruction
+    }
+
+    fn profile_revision(&self) -> u64 {
+        self.profile.revision()
+    }
+
+    fn profile_is_empty(&self) -> bool {
+        self.profile.is_empty()
+    }
+
+    fn profile_snapshot(&self) -> profile::Profile {
+        self.profile.clone()
+    }
+
+    fn populate_preview_users(&mut self) {
+        populate_preview_users(&mut self.vm);
+    }
+
+    fn is_running(&self) -> bool {
+        self.vm
+            .find_user(USER_ID)
+            .is_some_and(|user| user.proc.is_running)
+    }
+
+    fn run(&mut self) {
+        self.vm.user_run(USER_ID);
+    }
+
+    fn halt(&mut self) {
+        self.vm.user_halt(USER_ID);
+    }
+
+    fn clear_delay(&mut self) {
+        self.vm.make_user(USER_ID).proc.sleep_for = 0;
+    }
+
+    fn step(&mut self, grab: Option<ActiveOverlayGrab>) -> Option<u16> {
+        self.halt();
+        self.run();
+        self.tick(1, grab);
+        let breakpoint = self.breakpoint_hit();
+        self.halt();
+        breakpoint
+    }
+
+    fn skip_delay(
+        &mut self,
+        delay: u32,
+        local_only: bool,
+        was_running: bool,
+        grab: Option<ActiveOverlayGrab>,
+    ) {
+        if local_only {
+            self.clear_delay();
+        } else {
+            if !was_running {
+                self.run();
+            }
+            self.tick(delay as usize, grab);
+            if !was_running {
+                self.halt();
+            }
+        }
+    }
+
+    fn delay(&mut self) -> u32 {
+        execution_delay(&mut self.vm)
+    }
+
+    fn breakpoint_hit(&mut self) -> Option<u16> {
+        vm_breakpoint_hit(&mut self.vm)
+    }
+
+    fn set_breakpoints(&mut self, addresses: &BTreeSet<CodeAddress>) {
+        sync_vm_banked_breakpoints(&mut self.vm, addresses);
+    }
+
+    fn load(&mut self, program: &AssembledProgram) {
+        self.executing_instruction = None;
+        self.profile = profile::Profile::default();
+        load_program_into_user(&mut self.vm, USER_ID, program)
+            .expect("loaded programs have been validated");
+    }
+
+    fn move_grab(&mut self, grab: &mut ActiveOverlayGrab, pointer: (f32, f32)) -> bool {
+        move_grabbed_ship(&mut self.vm, grab, pointer)
+    }
+
+    fn release_grab(&mut self, grab: &ActiveOverlayGrab) {
+        release_grabbed_ship(&mut self.vm, grab);
+    }
+
+    fn step_spring(&mut self, grab: &ActiveOverlayGrab, elapsed: f32) {
+        step_overlay_spring(&mut self.vm, grab, elapsed);
+    }
+}
+
+struct ProfileProjection {
+    heat: Vec<(Range<usize>, f32)>,
+    arrows: Vec<(Range<usize>, usize, bool)>,
+    lanes: usize,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct ActiveOverlayGrab {
     user_id: u64,
@@ -114,9 +352,11 @@ pub(crate) struct WaveApp {
     static_jump_pairs: BTreeSet<(usize, usize)>,
     static_jump_lanes: usize,
     dynamic_jump_lanes: usize,
-    profile: profile::Profile,
+    core: VmCore,
     drawn_profile_revision: u64,
     last_profile_draw: Instant,
+    profile_job_generation: u64,
+    profile_job_in_flight: Option<u64>,
     bank_section_decorations: RangeDecorationCollection,
     tinted_bank: Option<u16>,
     execution_line_decorations: RangeDecorationCollection,
@@ -131,14 +371,12 @@ pub(crate) struct WaveApp {
     _editor_cursor_subscription: Subscription,
     tick_rate_input: Entity<InputState>,
     tick_rate: u32,
-    vm: Box<SimulationVM>,
-    executing_instruction: Option<CodeAddress>,
     program: Option<AssembledProgram>,
     source_regions: Vec<Option<CodeRegion>>,
     private_code_end: u16,
     loaded_word_map: Vec<source_map::MappedWord>,
     memory_source_current: bool,
-    pending_auto_program: Option<(AssembledProgram, String)>,
+    pending_auto_program: Option<(CompiledSource, String)>,
     loaded_source: Option<String>,
     current_file: Option<PathBuf>,
     run_state: VmRunState,
@@ -152,9 +390,15 @@ pub(crate) struct WaveApp {
     _layout_quit_subscription: Subscription,
     _layout_release_subscription: Subscription,
     memory_view: memory::MemoryView,
+    memory_snapshot: Option<Arc<memory::MemorySnapshot>>,
+    memory_row_job_in_flight: bool,
+    memory_row_input: Option<Arc<memory::RowInput>>,
+    memory_row_result: Option<(u64, u64, Arc<memory::RowInput>, Vec<memory::Row>)>,
     source_link: Option<ui::SourceLink>,
     run_generation: u64,
     compile_generation: u64,
+    compile_in_flight: bool,
+    queued_compile: Option<CompileRequest>,
     overlay_grab: Option<ActiveOverlayGrab>,
     overlay_spring_generation: u64,
     hovered_ship: Option<u64>,
@@ -265,6 +509,8 @@ impl WaveApp {
                     this.source_link = None;
                     this.memory_view.selected.clear();
                     this.synced_cursor = None;
+                    this.profile_job_generation = this.profile_job_generation.wrapping_add(1);
+                    this.drawn_profile_revision = u64::MAX;
                     this.memory_source_current = this
                         .loaded_source
                         .as_ref()
@@ -349,9 +595,11 @@ impl WaveApp {
             static_jump_pairs: BTreeSet::new(),
             static_jump_lanes: 0,
             dynamic_jump_lanes: 0,
-            profile: profile::Profile::default(),
+            core: VmCore::new(),
             drawn_profile_revision: 0,
             last_profile_draw: Instant::now(),
+            profile_job_generation: 0,
+            profile_job_in_flight: None,
             bank_section_decorations,
             tinted_bank: None,
             execution_line_decorations,
@@ -366,8 +614,6 @@ impl WaveApp {
             _editor_cursor_subscription: editor_cursor_subscription,
             tick_rate_input,
             tick_rate: DEFAULT_TICK_RATE,
-            vm: SimulationVM::new(),
-            executing_instruction: None,
             program: None,
             source_regions: Vec::new(),
             private_code_end: CODE_START,
@@ -387,9 +633,15 @@ impl WaveApp {
             _layout_quit_subscription: layout_quit_subscription,
             _layout_release_subscription: layout_release_subscription,
             memory_view: memory::MemoryView::default(),
+            memory_snapshot: None,
+            memory_row_job_in_flight: false,
+            memory_row_input: None,
+            memory_row_result: None,
             source_link: None,
             run_generation: 0,
             compile_generation: 0,
+            compile_in_flight: false,
+            queued_compile: None,
             overlay_grab: None,
             overlay_spring_generation: 0,
             hovered_ship: None,
@@ -406,7 +658,7 @@ impl WaveApp {
         if let Some(error) = app.layout_error.clone() {
             app.set_status(error);
         }
-        populate_preview_users(&mut app.vm);
+        app.core.populate_preview_users();
         app.update_bank_section_tints(cx);
         app.compile_and_load(cx);
         let weak = cx.weak_entity();
@@ -631,6 +883,7 @@ impl WaveApp {
     fn schedule_auto_compile(&mut self, cx: &mut Context<Self>) {
         self.compile_generation = self.compile_generation.wrapping_add(1);
         self.pending_auto_program = None;
+        self.queued_compile = None;
         let compile_generation = self.compile_generation;
 
         cx.spawn(async move |this, cx| {
@@ -649,40 +902,84 @@ impl WaveApp {
     }
 
     fn compile_current_source(&mut self, load_while_running: bool, cx: &mut Context<Self>) {
-        let source = self.editor.read(cx).text().to_string();
+        self.compile_generation = self.compile_generation.wrapping_add(1);
         if load_while_running {
             self.pending_auto_program = None;
         }
-        match assemble_with_diagnostics(&source) {
-            Ok(program) => {
+        let request = CompileRequest {
+            generation: self.compile_generation,
+            source: self.editor.read(cx).text().to_string(),
+            load_while_running,
+        };
+        if self.compile_in_flight {
+            self.queued_compile = Some(request);
+        } else {
+            self.start_compile(request, cx);
+        }
+    }
+
+    fn start_compile(&mut self, request: CompileRequest, cx: &mut Context<Self>) {
+        self.compile_in_flight = true;
+        cx.spawn(async move |this, cx| {
+            let (request, result) = cx
+                .background_executor()
+                .spawn(async move {
+                    let result = compile_source(&request.source);
+                    (request, result)
+                })
+                .await;
+            let Some(entity) = this.upgrade() else {
+                return;
+            };
+            entity.update(cx, |this, cx| {
+                this.compile_in_flight = false;
+                if this.compile_generation == request.generation
+                    && this.editor.read(cx).text().to_string() == request.source
+                {
+                    this.apply_compile_result(
+                        request.source,
+                        result,
+                        request.load_while_running,
+                        cx,
+                    );
+                }
+                if let Some(queued) = this.queued_compile.take()
+                    && queued.generation == this.compile_generation
+                {
+                    this.start_compile(queued, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn apply_compile_result(
+        &mut self,
+        source: String,
+        result: CompileResult,
+        load_while_running: bool,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            CompileResult::Compiled(compiled) => {
                 self.update_compiler_diagnostics(&source, &[], cx);
-                let regions = match source_map::source_regions(&source) {
-                    Ok(regions) => regions,
-                    Err(error) => {
-                        self.pending_auto_program = None;
-                        self.clear_jump_decorations(cx);
-                        self.set_status(error);
-                        cx.notify();
-                        return;
-                    }
-                };
-                self.update_jump_decorations(&source, &program, &regions, cx);
-                if let Err(error) = validate_program(&program) {
+                self.update_jump_decorations(&source, &compiled.jumps, cx);
+                if let Err(error) = &compiled.mapping {
                     self.pending_auto_program = None;
-                    self.set_status(error);
+                    self.set_status(error.clone());
                 } else if load_while_running || self.run_state != VmRunState::Running {
-                    self.load_compiled_program(program, source, cx);
+                    self.load_compiled_program(compiled, source, cx);
                 } else {
-                    self.pending_auto_program = Some((program.clone(), source));
                     self.set_status(format!(
                         "Assembled {} code words, {} memory words and {} banks; halt the CPU to load.",
-                        program.code.len(),
-                        program.memory.len(),
-                        program.banks.len()
+                        compiled.program.code.len(),
+                        compiled.program.memory.len(),
+                        compiled.program.banks.len()
                     ));
+                    self.pending_auto_program = Some((compiled, source));
                 }
             }
-            Err(diagnostics) => {
+            CompileResult::Diagnostics(diagnostics) => {
                 self.clear_jump_decorations(cx);
                 self.update_compiler_diagnostics(&source, &diagnostics, cx);
                 self.set_status(
@@ -692,6 +989,12 @@ impl WaveApp {
                         .collect::<Vec<_>>()
                         .join("\n"),
                 );
+            }
+            CompileResult::Error(error) => {
+                self.update_compiler_diagnostics(&source, &[], cx);
+                self.pending_auto_program = None;
+                self.clear_jump_decorations(cx);
+                self.set_status(error);
             }
         }
         cx.notify();
@@ -725,12 +1028,12 @@ impl WaveApp {
     fn update_jump_decorations(
         &mut self,
         source: &str,
-        program: &AssembledProgram,
-        regions: &[Option<CodeRegion>],
+        jumps: &[source_map::LabelledJump],
         cx: &mut Context<Self>,
     ) {
+        self.profile_job_generation = self.profile_job_generation.wrapping_add(1);
+        self.drawn_profile_revision = u64::MAX;
         let jump_colors = theme::Palette::from_global(cx).jump_arrows;
-        let jumps = source_map::labelled_jumps(source, &program.source_map, regions);
         let lane_count = jumps
             .iter()
             .map(|jump| jump.lane + 1)
@@ -743,7 +1046,7 @@ impl WaveApp {
             .collect();
         let width = jump_gutter_width(lane_count + self.dynamic_jump_lanes);
         let decorations = jumps
-            .into_iter()
+            .iter()
             .filter_map(|jump| {
                 let source_range = source_line_range(source, jump.source_line)?;
                 let target_range = source_line_range(source, jump.target_line)?;
@@ -768,6 +1071,7 @@ impl WaveApp {
         self.editor.update(cx, |state, cx| {
             state.set_gutter_decorations_after_line_numbers_width(width, cx);
         });
+        self.update_profile_decorations(cx);
     }
 
     fn clear_jump_decorations(&mut self, cx: &mut Context<Self>) {
@@ -783,8 +1087,24 @@ impl WaveApp {
     }
 
     fn update_profile_decorations(&mut self, cx: &mut Context<Self>) {
-        let revision = self.profile.revision();
+        let revision = self.core.profile_revision();
         if revision == self.drawn_profile_revision {
+            return;
+        }
+        let source = self.editor.read(cx).text().to_string();
+        let program = self
+            .program
+            .as_ref()
+            .filter(|_| self.loaded_source.as_deref() == Some(source.as_str()));
+        let (Some(program), false) = (program, self.core.profile_is_empty()) else {
+            self.profile_job_generation = self.profile_job_generation.wrapping_add(1);
+            self.drawn_profile_revision = revision;
+            self.heat_decorations.clear(cx);
+            self.dynamic_jump_decorations.clear(cx);
+            self.set_dynamic_jump_lanes(0, cx);
+            return;
+        };
+        if self.profile_job_in_flight.is_some() {
             return;
         }
         if self.run_state == VmRunState::Running
@@ -793,119 +1113,81 @@ impl WaveApp {
         {
             return;
         }
-        self.drawn_profile_revision = revision;
         self.last_profile_draw = Instant::now();
-
-        let source = self.editor.read(cx).text().to_string();
-        let program = self
-            .program
-            .as_ref()
-            .filter(|_| self.loaded_source.as_deref() == Some(source.as_str()));
-        let (Some(program), false) = (program, self.profile.is_empty()) else {
-            self.heat_decorations.clear(cx);
-            self.dynamic_jump_decorations.clear(cx);
-            self.set_dynamic_jump_lanes(0, cx);
-            return;
-        };
-
-        let resolve = |location: CodeAddress| {
-            let end = match location.region {
-                CodeRegion::Private => self.private_code_end,
-                CodeRegion::Bank(bank) => {
-                    MEM_PRIV_NVT_END + program.banks.get(&bank)?.len() as u16
-                }
-            };
-            source_map::banked_source_line_for_address(
-                &program.source_map,
-                &self.source_regions,
-                location,
-                end,
-            )
-        };
-        let line_cycles = self.profile.line_cycles(resolve);
-        let mut destinations = self.profile.line_destinations(resolve);
-        // Resolved destinations are instruction lines, while labelled jumps point at the
-        // label line above; treat those as the same destination and draw to the label.
-        for (&source_line, targets) in &mut destinations {
-            *targets = targets
-                .iter()
-                .filter_map(|&target| {
-                    let labels = source_map::label_lines_above(&source, target);
-                    if self.static_jump_pairs.contains(&(source_line, target))
-                        || labels
-                            .iter()
-                            .any(|&label| self.static_jump_pairs.contains(&(source_line, label)))
-                    {
-                        None
-                    } else {
-                        Some(labels.last().copied().unwrap_or(target))
-                    }
+        self.profile_job_generation = self.profile_job_generation.wrapping_add(1);
+        let generation = self.profile_job_generation;
+        self.profile_job_in_flight = Some(generation);
+        let profile = self.core.profile_snapshot();
+        let program = program.clone();
+        let regions = self.source_regions.clone();
+        let private_code_end = self.private_code_end;
+        let static_pairs = self.static_jump_pairs.clone();
+        let compile_generation = self.compile_generation;
+        cx.spawn(async move |this, cx| {
+            let projection = cx
+                .background_executor()
+                .spawn(async move {
+                    build_profile_projection(
+                        &profile,
+                        &source,
+                        &program,
+                        &regions,
+                        private_code_end,
+                        &static_pairs,
+                    )
                 })
-                .collect();
-        }
-        destinations.retain(|_, targets| !targets.is_empty());
+                .await;
+            let Some(entity) = this.upgrade() else {
+                return;
+            };
+            entity.update(cx, |this, cx| {
+                if this.profile_job_in_flight != Some(generation) {
+                    return;
+                }
+                this.profile_job_in_flight = None;
+                if this.profile_job_generation != generation
+                    || this.compile_generation != compile_generation
+                {
+                    this.update_profile_decorations(cx);
+                    return;
+                }
+                this.drawn_profile_revision = revision;
+                this.apply_profile_projection(projection, cx);
+                if this.core.profile_revision() != revision {
+                    this.update_profile_decorations(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
 
-        let max_cycles = line_cycles.values().copied().max().unwrap_or(0).max(1) as f32;
-        let heat = line_cycles
+    fn apply_profile_projection(&mut self, projection: ProfileProjection, cx: &mut Context<Self>) {
+        let heat = projection
+            .heat
             .into_iter()
-            .filter_map(|(line, cycles)| {
-                let range = source_line_range(&source, line)?;
-                Some(
-                    GutterDecoration::new(range)
-                        .with_color(theme::heat_color((cycles as f32).ln_1p() / max_cycles.ln_1p()))
-                        .with_shape(GutterDecorationShape::Bar),
-                )
+            .map(|(range, intensity)| {
+                GutterDecoration::new(range)
+                    .with_color(theme::heat_color(intensity))
+                    .with_shape(GutterDecorationShape::Bar)
             })
             .collect();
         self.heat_decorations.set(heat, cx);
-
         let color = theme::Palette::from_global(cx).jump_arrows.dynamic();
-        let mut groups = destinations
+        let decorations = projection
+            .arrows
             .into_iter()
-            .map(|(source_line, targets)| {
-                let first = targets.first().copied().unwrap_or(source_line).min(source_line);
-                let last = targets.last().copied().unwrap_or(source_line).max(source_line);
-                (first, last, source_line, targets)
+            .map(|(range, lane, source_at_top)| {
+                GutterDecoration::new(range)
+                    .with_color(color)
+                    .with_shape(GutterDecorationShape::JumpArrow)
+                    .after_line_numbers()
+                    .with_lane(self.static_jump_lanes + lane)
+                    .with_jump_arrow_source_at_top(source_at_top)
             })
-            .collect::<Vec<_>>();
-        groups.sort_by_key(|&(first, last, ..)| (first, last));
-
-        let mut lane_ends = Vec::<usize>::new();
-        let mut decorations = Vec::new();
-        for (first, last, source_line, targets) in groups {
-            let lane = lane_ends
-                .iter()
-                .position(|&end| end < first)
-                .unwrap_or_else(|| {
-                    lane_ends.push(0);
-                    lane_ends.len() - 1
-                });
-            lane_ends[lane] = last;
-            let Some(source_range) = source_line_range(&source, source_line) else {
-                continue;
-            };
-            // Every branch shares the lane and the start stub, so they draw as one tree.
-            for target in targets {
-                let Some(target_range) = source_line_range(&source, target) else {
-                    continue;
-                };
-                let (top, bottom) = if source_line <= target {
-                    (&source_range, &target_range)
-                } else {
-                    (&target_range, &source_range)
-                };
-                decorations.push(
-                    GutterDecoration::new(top.start..bottom.end)
-                        .with_color(color)
-                        .with_shape(GutterDecorationShape::JumpArrow)
-                        .after_line_numbers()
-                        .with_lane(self.static_jump_lanes + lane)
-                        .with_jump_arrow_source_at_top(source_line <= target),
-                );
-            }
-        }
+            .collect();
         self.dynamic_jump_decorations.set(decorations, cx);
-        self.set_dynamic_jump_lanes(lane_ends.len(), cx);
+        self.set_dynamic_jump_lanes(projection.lanes, cx);
     }
 
     fn set_dynamic_jump_lanes(&mut self, lanes: usize, cx: &mut Context<Self>) {
@@ -921,14 +1203,30 @@ impl WaveApp {
 
     fn load_compiled_program(
         &mut self,
-        program: AssembledProgram,
+        compiled: CompiledSource,
         source: String,
         cx: &mut Context<Self>,
     ) {
-        if let Err(error) = self.load_program(&program, &source) {
-            self.set_status(error);
-            return;
-        }
+        let CompiledSource {
+            program,
+            regions,
+            mapping,
+            ..
+        } = compiled;
+        let (private_code_end, loaded_word_map) = match mapping {
+            Ok(mapping) => mapping,
+            Err(error) => {
+                self.set_status(error);
+                return;
+            }
+        };
+        self.install_program(
+            &program,
+            &source,
+            regions,
+            private_code_end,
+            loaded_word_map,
+        );
         self.set_status(format!(
             "Assembled and loaded {} code words, {} memory words and {} banks.",
             program.code.len(),
@@ -959,13 +1257,23 @@ impl WaveApp {
         let private_code_end = private_code_end(program, source, &regions);
         let loaded_word_map =
             source_map::loaded_word_map(source, program, &regions, private_code_end)?;
+        self.install_program(program, source, regions, private_code_end, loaded_word_map);
+        Ok(())
+    }
+
+    fn install_program(
+        &mut self,
+        program: &AssembledProgram,
+        source: &str,
+        regions: Vec<Option<CodeRegion>>,
+        private_code_end: u16,
+        loaded_word_map: Vec<source_map::MappedWord>,
+    ) {
         self.cancel_run();
         self.release_overlay_grab();
-        self.executing_instruction = None;
-        self.profile = profile::Profile::default();
+        self.core.load(program);
         self.drawn_profile_revision = u64::MAX;
-        load_program_into_user(&mut self.vm, USER_ID, program)
-            .expect("loaded programs have been validated");
+        self.profile_job_generation = self.profile_job_generation.wrapping_add(1);
         self.source_regions = regions;
         self.private_code_end = private_code_end;
         self.loaded_word_map = loaded_word_map;
@@ -975,7 +1283,6 @@ impl WaveApp {
         self.loaded_source = Some(source.to_owned());
         self.memory_source_current = true;
         self.run_state = VmRunState::Halted;
-        Ok(())
     }
 
     fn mapping_is_current(&mut self, cx: &mut Context<Self>) -> bool {
@@ -1054,10 +1361,7 @@ impl WaveApp {
             self.set_status("This source line has no loaded memory words.".to_owned());
         } else {
             self.start_source_link(&[line], cx);
-            let active_bank = self
-                .vm
-                .find_user(USER_ID)
-                .map_or(0, |user| user.proc.bank1_select);
+            let active_bank = self.core.active_bank().unwrap_or(0);
             self.memory_view.reveal(locations, active_bank);
             self.workspace.show(ui::DockView::Memory, window, cx);
             self.set_status("Showing loaded words for the selected source line.".to_owned());
@@ -1130,11 +1434,7 @@ impl WaveApp {
 
     fn step(&mut self, cx: &mut Context<Self>) {
         self.cancel_run();
-        self.vm.user_halt(USER_ID);
-        self.vm.user_run(USER_ID);
-        self.tick_vm(1);
-        let breakpoint_hit = self.vm_breakpoint_hit();
-        self.vm.user_halt(USER_ID);
+        let breakpoint_hit = self.core.step(self.overlay_grab);
         if let Some(address) = breakpoint_hit {
             self.run_state = VmRunState::Breakpoint(address);
             self.set_status(format!("Stopped at breakpoint 0x{address:04X}."));
@@ -1153,18 +1453,12 @@ impl WaveApp {
             return;
         }
 
+        let was_running = self.run_state == VmRunState::Running;
+        self.core
+            .skip_delay(delay, local_only, was_running, self.overlay_grab);
         if local_only {
-            self.vm.make_user(USER_ID).proc.sleep_for = 0;
             self.set_status(format!("Cleared {delay} local delay ticks."));
         } else {
-            let was_running = self.run_state == VmRunState::Running;
-            if !was_running {
-                self.vm.user_run(USER_ID);
-            }
-            self.tick_vm(delay as usize);
-            if !was_running {
-                self.vm.user_halt(USER_ID);
-            }
             self.set_status(format!("Skipped {delay} execution delay ticks."));
         }
         self.update_execution_line(cx);
@@ -1198,7 +1492,7 @@ impl WaveApp {
 
         self.cancel_run();
         let run_generation = self.run_generation;
-        self.vm.user_run(USER_ID);
+        self.core.run();
         self.run_state = VmRunState::Running;
         self.set_status(format!("Running at {tick_rate} ticks per second."));
         self.update_execution_line(cx);
@@ -1226,7 +1520,7 @@ impl WaveApp {
 
                     let current_source = this.editor.read(cx).text().to_string();
                     if this.loaded_source.as_deref() != Some(current_source.as_str()) {
-                        this.vm.user_halt(USER_ID);
+                        this.core.halt();
                         this.run_state = VmRunState::Halted;
                         this.set_status(
                             "Source changed; assemble it before continuing.".to_owned(),
@@ -1262,11 +1556,7 @@ impl WaveApp {
                             cx.notify();
                             return false;
                         }
-                        if !this
-                            .vm
-                            .find_user(USER_ID)
-                            .is_some_and(|user| user.proc.is_running)
-                        {
+                        if !this.core.is_running() {
                             this.run_state = VmRunState::Halted;
                             this.set_status("CPU halted.".to_owned());
                             this.load_pending_program_if_halted(cx);
@@ -1307,7 +1597,7 @@ impl WaveApp {
             self.set_status("CPU reset and program restarted.".to_owned());
         } else {
             self.cancel_run();
-            self.vm.user_halt(USER_ID);
+            self.core.halt();
             self.run_state = VmRunState::Halted;
             self.set_status("Assemble a program before restarting.".to_owned());
         }
@@ -1318,7 +1608,7 @@ impl WaveApp {
 
     fn halt(&mut self, cx: &mut Context<Self>) {
         self.cancel_run();
-        self.vm.user_halt(USER_ID);
+        self.core.halt();
         self.run_state = VmRunState::Halted;
         self.set_status("CPU halted.".to_owned());
         self.load_pending_program_if_halted(cx);
@@ -1331,25 +1621,13 @@ impl WaveApp {
     }
 
     fn tick_vm(&mut self, tick_count: usize) {
-        if let Some(user) = self.vm.find_user_mut(USER_ID) {
-            user.proc.pc_history.enabled = true;
-        }
-        self.vm.tick(tick_count);
-        if let Some(user) = self.vm.find_user_mut(USER_ID) {
-            for &sample in &user.proc.pc_history.samples {
-                self.profile.record(sample);
-            }
-        }
-        if let Some(grab) = self.overlay_grab {
-            apply_overlay_spring(&mut self.vm, &grab);
-        }
-        self.executing_instruction = current_instruction_location(&self.vm);
+        self.core.tick(tick_count, self.overlay_grab);
     }
 
     fn release_overlay_grab(&mut self) {
         if let Some(grab) = self.overlay_grab.take() {
             self.overlay_spring_generation = self.overlay_spring_generation.wrapping_add(1);
-            release_grabbed_ship(&mut self.vm, &grab);
+            self.core.release_grab(&grab);
         }
     }
 
@@ -1377,7 +1655,7 @@ impl WaveApp {
                     if this.run_state != VmRunState::Running
                         && let Some(grab) = this.overlay_grab
                     {
-                        step_overlay_spring(&mut this.vm, &grab, elapsed);
+                        this.core.step_spring(&grab, elapsed);
                         cx.notify();
                     }
                     true
@@ -1391,7 +1669,7 @@ impl WaveApp {
     }
 
     fn execution_delay(&mut self) -> u32 {
-        execution_delay(&mut self.vm)
+        self.core.delay()
     }
 
     fn breakpoint_addresses(&self, cx: &App) -> BTreeSet<CodeAddress> {
@@ -1419,19 +1697,16 @@ impl WaveApp {
 
     fn sync_vm_breakpoints(&mut self, cx: &App) {
         let addresses = self.breakpoint_addresses(cx);
-        sync_vm_banked_breakpoints(&mut self.vm, &addresses);
+        self.core.set_breakpoints(&addresses);
     }
 
     fn vm_breakpoint_hit(&mut self) -> Option<u16> {
-        vm_breakpoint_hit(&mut self.vm)
+        self.core.breakpoint_hit()
     }
 
     fn update_bank_section_tints(&mut self, cx: &mut Context<Self>) {
         let source = self.editor.read(cx).text().to_string();
-        let active_bank = self
-            .vm
-            .find_user(USER_ID)
-            .map(|user| user.proc.bank1_select);
+        let active_bank = self.core.active_bank();
         self.tinted_bank = active_bank;
         let regions = match source_map::source_regions(&source) {
             Ok(regions) => regions,
@@ -1449,10 +1724,7 @@ impl WaveApp {
 
     fn update_execution_line(&mut self, cx: &mut Context<Self>) {
         self.update_profile_decorations(cx);
-        let active_bank = self
-            .vm
-            .find_user(USER_ID)
-            .map(|user| user.proc.bank1_select);
+        let active_bank = self.core.active_bank();
         if self.tinted_bank != active_bank {
             self.update_bank_section_tints(cx);
         }
@@ -1465,11 +1737,9 @@ impl WaveApp {
         let highlight_color = theme.primary.alpha(0.14);
         let source = self.editor.read(cx).text().to_string();
         let execution_address = if execution_delay > 0 {
-            self.executing_instruction
+            self.core.executing_location()
         } else {
-            self.vm
-                .find_user(USER_ID)
-                .map(|user| code_address(user.proc.ins_ptr.x, user.proc.bank1_select))
+            self.core.next_location()
         };
         let range = self
             .program
@@ -1578,7 +1848,7 @@ fn populate_preview_users(vm: &mut SimulationVM) {
         let user = vm.make_user(user_id);
         user.user_color = color;
         user.user_color_loaded = true;
-        user.ship.set_color(color);
+        user.set_color(color);
         load_program_into_user(vm, user_id, &program).expect("the bundled program must fit");
         vm.user_run(user_id);
     }
@@ -1588,6 +1858,124 @@ fn random_user_color(random_state: &RandomState, user_id: u64) -> u32 {
     let mut hasher = random_state.build_hasher();
     user_id.hash(&mut hasher);
     (hasher.finish() & 0x00ff_ffff) as u32
+}
+
+fn build_profile_projection(
+    profile: &profile::Profile,
+    source: &str,
+    program: &AssembledProgram,
+    regions: &[Option<CodeRegion>],
+    private_code_end: u16,
+    static_pairs: &BTreeSet<(usize, usize)>,
+) -> ProfileProjection {
+    let resolve = |location: CodeAddress| {
+        let end = match location.region {
+            CodeRegion::Private => private_code_end,
+            CodeRegion::Bank(bank) => MEM_PRIV_NVT_END + program.banks.get(&bank)?.len() as u16,
+        };
+        source_map::banked_source_line_for_address(&program.source_map, regions, location, end)
+    };
+    let line_cycles = profile.line_cycles(resolve);
+    let mut destinations = profile.line_destinations(resolve);
+    for (&source_line, targets) in &mut destinations {
+        *targets = targets
+            .iter()
+            .filter_map(|&target| {
+                let labels = source_map::label_lines_above(source, target);
+                if static_pairs.contains(&(source_line, target))
+                    || labels
+                        .iter()
+                        .any(|&label| static_pairs.contains(&(source_line, label)))
+                {
+                    None
+                } else {
+                    Some(labels.last().copied().unwrap_or(target))
+                }
+            })
+            .collect();
+    }
+    destinations.retain(|_, targets| !targets.is_empty());
+
+    let max_cycles = line_cycles.values().copied().max().unwrap_or(0).max(1) as f32;
+    let heat = line_cycles
+        .into_iter()
+        .filter_map(|(line, cycles)| {
+            let range = source_line_range(source, line)?;
+            Some((range, (cycles as f32).ln_1p() / max_cycles.ln_1p()))
+        })
+        .collect();
+
+    let mut groups = destinations
+        .into_iter()
+        .map(|(source_line, targets)| {
+            let first = targets
+                .first()
+                .copied()
+                .unwrap_or(source_line)
+                .min(source_line);
+            let last = targets
+                .last()
+                .copied()
+                .unwrap_or(source_line)
+                .max(source_line);
+            (first, last, source_line, targets)
+        })
+        .collect::<Vec<_>>();
+    groups.sort_by_key(|&(first, last, ..)| (first, last));
+    let mut lane_ends = Vec::<usize>::new();
+    let mut arrows = Vec::new();
+    for (first, last, source_line, targets) in groups {
+        let lane = lane_ends
+            .iter()
+            .position(|&end| end < first)
+            .unwrap_or_else(|| {
+                lane_ends.push(0);
+                lane_ends.len() - 1
+            });
+        lane_ends[lane] = last;
+        let Some(source_range) = source_line_range(source, source_line) else {
+            continue;
+        };
+        for target in targets {
+            let Some(target_range) = source_line_range(source, target) else {
+                continue;
+            };
+            let (top, bottom) = if source_line <= target {
+                (&source_range, &target_range)
+            } else {
+                (&target_range, &source_range)
+            };
+            arrows.push((top.start..bottom.end, lane, source_line <= target));
+        }
+    }
+    ProfileProjection {
+        heat,
+        arrows,
+        lanes: lane_ends.len(),
+    }
+}
+
+fn compile_source(source: &str) -> CompileResult {
+    let program = match assemble_with_diagnostics(source) {
+        Ok(program) => program,
+        Err(diagnostics) => return CompileResult::Diagnostics(diagnostics),
+    };
+    let regions = match source_map::source_regions(source) {
+        Ok(regions) => regions,
+        Err(error) => return CompileResult::Error(error),
+    };
+    let jumps = source_map::labelled_jumps(source, &program.source_map, &regions);
+    let mapping = validate_program(&program).and_then(|()| {
+        let private_code_end = private_code_end(&program, source, &regions);
+        source_map::loaded_word_map(source, &program, &regions, private_code_end)
+            .map(|mapping| (private_code_end, mapping))
+    });
+    CompileResult::Compiled(CompiledSource {
+        program,
+        regions,
+        jumps,
+        mapping,
+    })
 }
 
 fn validate_program(program: &AssembledProgram) -> Result<(), String> {
@@ -1672,12 +2060,36 @@ fn current_instruction_location(vm: &SimulationVM) -> Option<CodeAddress> {
     Some(code_address(proc.current_ins_addr, proc.current_ins_bank))
 }
 
+fn ship_states(vm: &mut SimulationVM) -> Vec<ShipState> {
+    let mut user_ids = Vec::new();
+    vm.users_apply(|_, user_id| user_ids.push(user_id));
+    user_ids
+        .into_iter()
+        .filter_map(|user_id| {
+            let (user, physics, _) = vm.get_user_and_ship(user_id)?;
+            Some(ShipState {
+                user_id,
+                entity_id: user.eid,
+                position: (physics.pos.x, physics.pos.y),
+                velocity: (physics.vel.x, physics.vel.y),
+                acceleration: (physics.accel.x, physics.accel.y),
+                heading: physics.heading,
+                color: user.flight.color,
+                engine: user.flight.engine,
+                requested_heading: user.flight.req_heading,
+                radar_count: user.rad.number_scan_returns,
+                radar_scans: user.rad.scans,
+            })
+        })
+        .collect()
+}
+
 fn move_grabbed_ship(
     vm: &mut SimulationVM,
     grab: &mut ActiveOverlayGrab,
     pointer_position: (f32, f32),
 ) -> bool {
-    if vm.find_user(grab.user_id).is_none() {
+    if vm.get_user_and_ship(grab.user_id).is_none() {
         return false;
     }
     grab.position = (
@@ -1688,10 +2100,9 @@ fn move_grabbed_ship(
 }
 
 fn apply_overlay_spring(vm: &mut SimulationVM, grab: &ActiveOverlayGrab) {
-    let Some(user) = vm.find_user_mut(grab.user_id) else {
+    let Some((_, phy, _)) = vm.get_user_and_ship_mut(grab.user_id) else {
         return;
     };
-    let phy = &mut user.ship.phy;
     let spring = overlay_spring_acceleration(
         (phy.pos.x, phy.pos.y),
         grab.position,
@@ -1707,10 +2118,9 @@ fn step_overlay_spring(vm: &mut SimulationVM, grab: &ActiveOverlayGrab, elapsed_
     }
     let elapsed_seconds = elapsed_seconds.min(MAX_OVERLAY_SPRING_STEP);
 
-    let Some(user) = vm.find_user_mut(grab.user_id) else {
+    let Some((_, phy, _)) = vm.get_user_and_ship_mut(grab.user_id) else {
         return;
     };
-    let phy = &mut user.ship.phy;
     let substep_count = (elapsed_seconds / MAX_OVERLAY_SPRING_SUBSTEP).ceil() as usize;
     let substep = elapsed_seconds / substep_count as f32;
     let substep_squared = substep * substep;
@@ -1733,9 +2143,9 @@ fn step_overlay_spring(vm: &mut SimulationVM, grab: &ActiveOverlayGrab, elapsed_
 }
 
 fn release_grabbed_ship(vm: &mut SimulationVM, grab: &ActiveOverlayGrab) {
-    if let Some(user) = vm.find_user_mut(grab.user_id) {
-        user.ship.phy.accel.x = 0.;
-        user.ship.phy.accel.y = 0.;
+    if let Some((_, phy, _)) = vm.get_user_and_ship_mut(grab.user_id) {
+        phy.accel.x = 0.;
+        phy.accel.y = 0.;
     }
 }
 

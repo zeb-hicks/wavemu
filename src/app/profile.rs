@@ -7,7 +7,7 @@ use super::{code_address, source_map::CodeAddress};
 /// Arrows are only drawn for instructions that reached fewer than this many destinations.
 pub(super) const MAX_DYNAMIC_DESTINATIONS: usize = 5;
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct Profile {
     cycles: BTreeMap<CodeAddress, u64>,
     destinations: BTreeMap<CodeAddress, BTreeSet<CodeAddress>>,

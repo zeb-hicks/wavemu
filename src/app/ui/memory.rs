@@ -6,13 +6,16 @@ use gpui_kit::{
     Point, ScrollEvent, SharedString, TextAlign, TextRun, Window, canvas, div, fill, point,
     prelude::*, px, size,
 };
-use meivm2::{MEM_BLOCK_END, MEM_BLOCK_START, SimulationVM};
+use meivm2::{MEM_BLOCK_END, MEM_BLOCK_START};
 
 use crate::app::{
-    CodeAddress, CodeRegion, USER_ID, WaveApp,
+    CodeAddress, CodeRegion, VmRunState, WaveApp,
     memory::{self, ROW_HEIGHT, Row, SECTIONS},
     theme::Palette,
 };
+
+#[cfg(test)]
+use crate::app::USER_ID;
 
 use super::components::{VectorGrouping, word_presentation};
 
@@ -41,8 +44,8 @@ struct PaintedRow {
     words: [PaintedWord; 4],
 }
 
-fn grouping(vm: &SimulationVM, address: u16) -> VectorGrouping {
-    match memory::module_word(vm, address) {
+fn grouping(snapshot: &memory::MemorySnapshot, address: u16) -> VectorGrouping {
+    match snapshot.module_word(address) {
         Some((1 | 2, 4)) | Some((0x4050, 12)) => VectorGrouping::TripleLast,
         Some((0x4040, word @ 8..=28)) if word % 4 == 0 => VectorGrouping::TripleLast,
         _ => VectorGrouping::Words,
@@ -115,16 +118,14 @@ fn location(address: u16, bank: u16) -> CodeAddress {
 }
 
 pub(super) fn mapped_word_bounds(app: &WaveApp, target: CodeAddress) -> Option<Bounds<Pixels>> {
-    let active = app
-        .vm
-        .find_user(USER_ID)
-        .map_or(0, |user| user.proc.bank1_select);
+    let snapshot = app.memory_snapshot.as_ref()?;
+    let active = snapshot.active_bank;
     if matches!(target.region, CodeRegion::Bank(bank) if bank != app.memory_view.bank(active)) {
         return None;
     }
     let index = row_index(app, target.address)?;
     let offset = usize::from(target.address % 4);
-    let group = grouping(&app.vm, target.address & !3);
+    let group = grouping(snapshot, target.address & !3);
     let column = group.ranges().iter().find_map(|&(start, end)| {
         (start <= offset && offset < end).then(|| start + end - 1 - offset)
     })?;
@@ -154,7 +155,7 @@ fn hovered_word(app: &WaveApp, rows: &[Row], position: Point<Pixels>) -> Option<
     let Row::Words(address) = *rows.get(index)? else {
         return None;
     };
-    Some(address + word_at_x(grouping(&app.vm, address), x)? as u16)
+    Some(address + word_at_x(grouping(app.memory_snapshot.as_ref()?, address), x)? as u16)
 }
 
 pub(super) fn render(
@@ -162,8 +163,19 @@ pub(super) fn render(
     palette: &Palette,
     cx: &mut Context<WaveApp>,
 ) -> impl IntoElement {
+    let active = app.core.active_bank().unwrap_or(0);
+    let bank = app.memory_view.bank(active);
+    let snapshot = std::sync::Arc::new(app.core.memory_snapshot(app.memory_view.expanded, bank));
+    app.memory_snapshot = Some(snapshot.clone());
     let old_rows = app.memory_view.rows();
-    let changed = app.memory_view.update_rows(&app.vm, &app.loaded_word_map);
+    let changed = if app.run_state == VmRunState::Running {
+        update_running_rows(app, snapshot.clone(), cx)
+    } else {
+        app.memory_row_input = None;
+        app.memory_row_result = None;
+        app.memory_view
+            .update_snapshot(&snapshot, &app.loaded_word_map)
+    };
     let rows = app.memory_view.rows();
     let scroll = app.memory_view.scroll.clone();
     if changed {
@@ -195,11 +207,6 @@ pub(super) fn render(
         scroll.set_offset(point(px(0.), -centered));
         app.memory_view.pending_reveal = None;
     }
-    let bank = app.memory_view.bank(
-        app.vm
-            .find_user(USER_ID)
-            .map_or(0, |user| user.proc.bank1_select),
-    );
     let current = app.memory_source_current;
     let tooltip = app.memory_view.hovered.and_then(|address| {
         let generated = current
@@ -211,12 +218,12 @@ pub(super) fn render(
         let text = if generated {
             "Generated code for the banked jump trampoline.".to_owned()
         } else {
-            let info = memory::word_info(&app.vm, address)?;
+            let info = snapshot.word_info(address)?;
             format!("{}: {}", info.name, info.description)
         };
         let row = row_index(app, address)?;
         let offset = usize::from(address % 4);
-        let group = grouping(&app.vm, address & !3);
+        let group = grouping(&snapshot, address & !3);
         let column = group.ranges().iter().find_map(|&(start, end)| {
             (start <= offset && offset < end).then(|| start + end - 1 - offset)
         })?;
@@ -239,6 +246,7 @@ pub(super) fn render(
     let palette = *palette;
     let entity = cx.entity();
     let paint_rows = rows.clone();
+    let paint_snapshot = snapshot.clone();
     let hover_rows = rows.clone();
     let click_rows = rows.clone();
     let content_height = px(rows.len() as f32 * ROW_HEIGHT);
@@ -287,9 +295,9 @@ pub(super) fn render(
                     && let Some(address) = hovered_word(this, &click_rows, event.position)
                 {
                     let active = this
-                        .vm
-                        .find_user(USER_ID)
-                        .map_or(0, |user| user.proc.bank1_select);
+                        .memory_snapshot
+                        .as_ref()
+                        .map_or(0, |snapshot| snapshot.active_bank);
                     this.navigate_from_memory(
                         location(address, this.memory_view.bank(active)),
                         window,
@@ -370,16 +378,16 @@ pub(super) fn render(
                                             None
                                         };
                                         PaintedWord {
-                                            value: memory::value(&app.vm, address, bank),
+                                            value: paint_snapshot.value(address),
                                             selected: app.memory_view.selected.contains(&location),
                                             link,
-                                            info: memory::word_info(&app.vm, address),
+                                            info: paint_snapshot.word_info(address),
                                         }
                                     });
                                     Some(PaintedRow {
                                         index,
                                         address,
-                                        grouping: grouping(&app.vm, address),
+                                        grouping: grouping(&paint_snapshot, address),
                                         words,
                                     })
                                 })
@@ -446,6 +454,64 @@ pub(super) fn render(
         })
 }
 
+fn update_running_rows(
+    app: &mut WaveApp,
+    snapshot: std::sync::Arc<memory::MemorySnapshot>,
+    cx: &mut Context<WaveApp>,
+) -> bool {
+    let bank = app.memory_view.bank(snapshot.active_bank);
+    let expanded = app.memory_view.expanded;
+    let changed = if let Some((run, compile, input, rows)) = app.memory_row_result.take() {
+        if run == app.run_generation
+            && compile == app.compile_generation
+            && input.matches(expanded, bank)
+        {
+            app.memory_view.replace_rows(rows)
+        } else {
+            app.memory_row_input = None;
+            false
+        }
+    } else {
+        false
+    };
+    if app.memory_row_job_in_flight {
+        return changed;
+    }
+
+    let input = std::sync::Arc::new(memory::RowInput::new(snapshot, &app.loaded_word_map));
+    if app.memory_row_input.as_deref() == Some(input.as_ref()) {
+        return changed;
+    }
+    app.memory_row_input = Some(input.clone());
+    app.memory_row_job_in_flight = true;
+    let run = app.run_generation;
+    let compile = app.compile_generation;
+    cx.spawn(async move |this, cx| {
+        let worker_input = input.clone();
+        let rows = cx
+            .background_executor()
+            .spawn(async move { worker_input.rows() })
+            .await;
+        let Some(entity) = this.upgrade() else {
+            return;
+        };
+        entity.update(cx, |this, cx| {
+            this.memory_row_job_in_flight = false;
+            if this.run_state == VmRunState::Running
+                && this.run_generation == run
+                && this.compile_generation == compile
+            {
+                this.memory_row_result = Some((run, compile, input, rows));
+            } else {
+                this.memory_row_input = None;
+            }
+            cx.notify();
+        });
+    })
+    .detach();
+    changed
+}
+
 fn header(
     app: &WaveApp,
     section: usize,
@@ -484,9 +550,9 @@ fn header(
         );
     if section == 2 {
         let active = app
-            .vm
-            .find_user(USER_ID)
-            .map_or(0, |user| user.proc.bank1_select);
+            .memory_snapshot
+            .as_ref()
+            .map_or(0, |snapshot| snapshot.active_bank);
         let bank = app.memory_view.bank(active);
         let label = if (MEM_BLOCK_START..MEM_BLOCK_END).contains(&usize::from(bank)) {
             format!(
@@ -511,9 +577,9 @@ fn header(
                     .child("◀")
                     .on_click(cx.listener(|this, _, _, cx| {
                         let active = this
-                            .vm
-                            .find_user(USER_ID)
-                            .map_or(0, |user| user.proc.bank1_select);
+                            .memory_snapshot
+                            .as_ref()
+                            .map_or(0, |snapshot| snapshot.active_bank);
                         this.memory_view.bank_override = Some(
                             this.memory_view
                                 .bank(active)
@@ -533,9 +599,9 @@ fn header(
                     .child("▶")
                     .on_click(cx.listener(|this, _, _, cx| {
                         let active = this
-                            .vm
-                            .find_user(USER_ID)
-                            .map_or(0, |user| user.proc.bank1_select);
+                            .memory_snapshot
+                            .as_ref()
+                            .map_or(0, |snapshot| snapshot.active_bank);
                         this.memory_view.bank_override = Some(
                             this.memory_view
                                 .bank(active)
@@ -799,14 +865,17 @@ mod tests {
 
     #[test]
     fn groups_follow_the_current_module_mapping() {
-        let mut vm = SimulationVM::new();
+        let mut vm = meivm2::SimulationVM::new();
         vm.make_user(USER_ID);
-        assert_eq!(grouping(&vm, 0x304), VectorGrouping::TripleLast);
-        assert_eq!(grouping(&vm, 0x328), VectorGrouping::Words);
+        let snapshot = memory::MemorySnapshot::capture(&vm, [true; SECTIONS.len()], 0);
+        assert_eq!(grouping(&snapshot, 0x304), VectorGrouping::TripleLast);
+        assert_eq!(grouping(&snapshot, 0x328), VectorGrouping::Words);
         vm.find_user_mut(USER_ID).unwrap().proc.mod_selects[0] = 0x4040;
-        assert_eq!(grouping(&vm, 0x328), VectorGrouping::TripleLast);
+        let snapshot = memory::MemorySnapshot::capture(&vm, [true; SECTIONS.len()], 0);
+        assert_eq!(grouping(&snapshot, 0x328), VectorGrouping::TripleLast);
         vm.find_user_mut(USER_ID).unwrap().proc.mod_selects[0] = 0x4050;
-        assert_eq!(grouping(&vm, 0x328), VectorGrouping::Words);
-        assert_eq!(grouping(&vm, 0x32c), VectorGrouping::TripleLast);
+        let snapshot = memory::MemorySnapshot::capture(&vm, [true; SECTIONS.len()], 0);
+        assert_eq!(grouping(&snapshot, 0x328), VectorGrouping::Words);
+        assert_eq!(grouping(&snapshot, 0x32c), VectorGrouping::TripleLast);
     }
 }

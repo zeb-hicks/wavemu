@@ -1,4 +1,4 @@
-use std::rc::Rc;
+use std::{rc::Rc, sync::Arc};
 
 use gpui_kit::ScrollHandle;
 use meivm2::{
@@ -27,6 +27,97 @@ pub(super) enum Row {
     Header(usize),
     Words(u16),
     Ellipsis(u16, u16),
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct MemorySnapshot {
+    expanded: [bool; SECTIONS.len()],
+    pub(super) active_bank: u16,
+    bank: u16,
+    values: Vec<Option<u16>>,
+    module_selects: Option<[u16; 7]>,
+}
+
+impl MemorySnapshot {
+    pub(super) fn capture(vm: &SimulationVM, expanded: [bool; SECTIONS.len()], bank: u16) -> Self {
+        let mut values = vec![None; 0x3000];
+        for (index, &(_, start, end)) in SECTIONS.iter().enumerate() {
+            if expanded[index] {
+                for address in start..end {
+                    values[usize::from(address)] = value(vm, address, bank);
+                }
+            }
+        }
+        let user = vm.find_user(USER_ID);
+        Self {
+            expanded,
+            active_bank: user.map_or(0, |user| user.proc.bank1_select),
+            bank,
+            values,
+            module_selects: user.map(|user| user.proc.mod_selects),
+        }
+    }
+
+    pub(super) fn value(&self, address: u16) -> Option<u16> {
+        self.values.get(usize::from(address)).copied().flatten()
+    }
+
+    pub(super) fn module_word(&self, address: u16) -> Option<(u16, u16)> {
+        if !(0x0300..0x0400).contains(&address) {
+            return None;
+        }
+        let selects = self.module_selects?;
+        let offset = address - 0x0300;
+        let slot = offset / 0x20;
+        let module = if slot == 0 {
+            1
+        } else {
+            selects[usize::from(slot - 1)]
+        };
+        Some((module, offset % 0x20))
+    }
+
+    pub(super) fn word_info(&self, address: u16) -> Option<WordInfo> {
+        word_info(address, self.module_word(address))
+    }
+}
+
+pub(super) struct RowInput {
+    snapshot: Arc<MemorySnapshot>,
+    mappings: Vec<CodeAddress>,
+}
+
+impl PartialEq for RowInput {
+    fn eq(&self, other: &Self) -> bool {
+        self.snapshot.expanded == other.snapshot.expanded
+            && self.snapshot.bank == other.snapshot.bank
+            && self.snapshot.values[0x40..] == other.snapshot.values[0x40..]
+            && self.mappings == other.mappings
+    }
+}
+
+impl Eq for RowInput {}
+
+impl RowInput {
+    pub(super) fn new(snapshot: Arc<MemorySnapshot>, mappings: &[MappedWord]) -> Self {
+        Self {
+            snapshot,
+            mappings: mappings.iter().map(|mapping| mapping.location).collect(),
+        }
+    }
+
+    pub(super) fn rows(&self) -> Vec<Row> {
+        build_rows(
+            self.snapshot.expanded,
+            self.snapshot.bank,
+            |address| self.snapshot.value(address),
+            |location| self.mappings.binary_search(&location).is_ok(),
+        )
+    }
+
+    pub(super) fn matches(&self, expanded: [bool; SECTIONS.len()], bank: u16) -> bool {
+        self.snapshot.expanded == expanded && self.snapshot.bank == bank
+    }
 }
 
 pub(super) struct MemoryView {
@@ -66,63 +157,44 @@ impl MemoryView {
         self.rows.clone()
     }
 
+    #[cfg(test)]
     pub(super) fn update_rows(&mut self, vm: &SimulationVM, mappings: &[MappedWord]) -> bool {
         let active = vm
             .find_user(USER_ID)
             .map_or(0, |user| user.proc.bank1_select);
         let bank = self.bank(active);
-        let mut rows = Vec::new();
-        for (index, &(_, start, end)) in SECTIONS.iter().enumerate() {
-            rows.push(Row::Header(index));
-            if self.expanded[index] {
-                if index == CPU_REGISTERS_SECTION {
-                    rows.extend((start..end).step_by(4).map(Row::Words));
-                    continue;
-                }
-                let region = if index == 2 {
-                    CodeRegion::Bank(bank)
-                } else {
-                    CodeRegion::Private
-                };
-                let blank_row = |address| {
-                    let row_value = value(vm, address, bank);
-                    (matches!(row_value, None | Some(0))
-                        && (address..address + 4).all(|word| {
-                            value(vm, word, bank) == row_value
-                                && mappings
-                                    .binary_search_by_key(
-                                        &CodeAddress {
-                                            region,
-                                            address: word,
-                                        },
-                                        |mapping| mapping.location,
-                                    )
-                                    .is_err()
-                        }))
-                    .then_some(row_value)
-                };
-                let mut address = start;
-                while address < end {
-                    let Some(row_value) = blank_row(address) else {
-                        rows.push(Row::Words(address));
-                        address += 4;
-                        continue;
-                    };
-                    let run_start = address;
-                    address += 4;
-                    while address < end && blank_row(address) == Some(row_value) {
-                        address += 4;
-                    }
-                    if address - run_start >= 16 {
-                        rows.push(Row::Words(run_start));
-                        rows.push(Row::Ellipsis(run_start + 4, address - 4));
-                        rows.push(Row::Words(address - 4));
-                    } else {
-                        rows.extend((run_start..address).step_by(4).map(Row::Words));
-                    }
-                }
-            }
-        }
+        let rows = build_rows(
+            self.expanded,
+            bank,
+            |address| value(vm, address, bank),
+            |location| {
+                mappings
+                    .binary_search_by_key(&location, |mapping| mapping.location)
+                    .is_ok()
+            },
+        );
+        self.replace_rows(rows)
+    }
+
+    pub(super) fn update_snapshot(
+        &mut self,
+        snapshot: &MemorySnapshot,
+        mappings: &[MappedWord],
+    ) -> bool {
+        let rows = build_rows(
+            snapshot.expanded,
+            snapshot.bank,
+            |address| snapshot.value(address),
+            |location| {
+                mappings
+                    .binary_search_by_key(&location, |mapping| mapping.location)
+                    .is_ok()
+            },
+        );
+        self.replace_rows(rows)
+    }
+
+    pub(super) fn replace_rows(&mut self, rows: Vec<Row>) -> bool {
         if *self.rows == rows {
             return false;
         }
@@ -151,28 +223,69 @@ impl MemoryView {
     }
 }
 
+fn build_rows(
+    expanded: [bool; SECTIONS.len()],
+    bank: u16,
+    read: impl Fn(u16) -> Option<u16>,
+    mapped: impl Fn(CodeAddress) -> bool,
+) -> Vec<Row> {
+    let mut rows = Vec::new();
+    for (index, &(_, start, end)) in SECTIONS.iter().enumerate() {
+        rows.push(Row::Header(index));
+        if expanded[index] {
+            if index == CPU_REGISTERS_SECTION {
+                rows.extend((start..end).step_by(4).map(Row::Words));
+                continue;
+            }
+            let region = if index == 2 {
+                CodeRegion::Bank(bank)
+            } else {
+                CodeRegion::Private
+            };
+            let blank_row = |address| {
+                let row_value = read(address);
+                (matches!(row_value, None | Some(0))
+                    && (address..address + 4).all(|word| {
+                        read(word) == row_value
+                            && !mapped(CodeAddress {
+                                region,
+                                address: word,
+                            })
+                    }))
+                .then_some(row_value)
+            };
+            let mut address = start;
+            while address < end {
+                let Some(row_value) = blank_row(address) else {
+                    rows.push(Row::Words(address));
+                    address += 4;
+                    continue;
+                };
+                let run_start = address;
+                address += 4;
+                while address < end && blank_row(address) == Some(row_value) {
+                    address += 4;
+                }
+                if address - run_start >= 16 {
+                    rows.push(Row::Words(run_start));
+                    rows.push(Row::Ellipsis(run_start + 4, address - 4));
+                    rows.push(Row::Words(address - 4));
+                } else {
+                    rows.extend((run_start..address).step_by(4).map(Row::Words));
+                }
+            }
+        }
+    }
+    rows
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct WordInfo {
     pub(super) name: String,
     pub(super) description: &'static str,
 }
 
-pub(super) fn module_word(vm: &SimulationVM, address: u16) -> Option<(u16, u16)> {
-    if !(0x0300..0x0400).contains(&address) {
-        return None;
-    }
-    let user = vm.find_user(USER_ID)?;
-    let offset = address - 0x0300;
-    let slot = offset / 0x20;
-    let module = if slot == 0 {
-        1
-    } else {
-        user.proc.mod_selects[usize::from(slot - 1)]
-    };
-    Some((module, offset % 0x20))
-}
-
-pub(super) fn word_info(vm: &SimulationVM, address: u16) -> Option<WordInfo> {
+fn word_info(address: u16, module_word: Option<(u16, u16)>) -> Option<WordInfo> {
     if address < 0x40 {
         let index = address / 4;
         let (register, description) = match index {
@@ -201,7 +314,7 @@ pub(super) fn word_info(vm: &SimulationVM, address: u16) -> Option<WordInfo> {
             description,
         });
     }
-    let (module, word) = module_word(vm, address)?;
+    let (module, word) = module_word?;
     let (name, description) = match (module, word) {
         (1 | 2, 0) => (
             "CSTA",
@@ -356,6 +469,46 @@ mod tests {
             dim_link: false,
             generated: false,
         }
+    }
+
+    #[test]
+    fn captured_rows_match_live_inspection() {
+        let (mut view, mut vm) = bank_view();
+        view.expanded.fill(true);
+        vm.make_user(USER_ID).write_priv(0, 0x104, 0x1234);
+        vm.make_user(USER_ID)
+            .write_priv(0, MEM_PRIV_V_START, 0x5678);
+        let mappings = [mapping(MEM_BLOCK_START as u16, 0x120)];
+        for bank in [MEM_BLOCK_START as u16, 0] {
+            view.bank_override = Some(bank);
+            view.update_rows(&vm, &mappings);
+            let snapshot = Arc::new(MemorySnapshot::capture(&vm, view.expanded, bank));
+            let input = RowInput::new(snapshot, &mappings);
+            assert_eq!(input.rows(), *view.rows());
+            assert_eq!(input.snapshot.value(MEM_PRIV_V_START), Some(0x5678));
+        }
+    }
+
+    #[test]
+    fn row_inputs_ignore_register_only_changes() {
+        let (mut view, mut vm) = bank_view();
+        view.expanded[0] = true;
+        let before = RowInput::new(
+            Arc::new(MemorySnapshot::capture(&vm, view.expanded, 0x10)),
+            &[],
+        );
+        vm.make_user(USER_ID).write_priv(0, 0x20, 1);
+        let registers_changed = RowInput::new(
+            Arc::new(MemorySnapshot::capture(&vm, view.expanded, 0x10)),
+            &[],
+        );
+        assert!(before == registers_changed);
+        vm.make_user(USER_ID).write_priv(0, 0x180, 1);
+        let memory_changed = RowInput::new(
+            Arc::new(MemorySnapshot::capture(&vm, view.expanded, 0x10)),
+            &[],
+        );
+        assert!(before != memory_changed);
     }
 
     #[test]
