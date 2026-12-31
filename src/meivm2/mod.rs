@@ -17,7 +17,7 @@ use std::iter::Iterator;
 use serde::{
     de::{self, Visitor}, ser::{self, SerializeStruct, Serializer}, Deserialize, Serialize
 };
-use rand::Rng;
+use rand::RngExt;
 use register::VMRegister;
 use opcode::{ Opcode, VMError, RegIndex, Swizzle };
 use vectormath::{
@@ -1511,16 +1511,16 @@ impl Default for PhysicsEntity {
 
 impl PhysicsEntity {
     pub fn randomize_position(&mut self) {
-        let mut rng = rand::thread_rng();
-        let (dir_s, dir_c) = rng.gen_range(0.0..f32::consts::TAU).sin_cos();
-        let speed: f32 = rng.gen_range(10.0..100.0);
+        let mut rng = rand::rng();
+        let (dir_s, dir_c) = rng.random_range(0.0..f32::consts::TAU).sin_cos();
+        let speed: f32 = rng.random_range(10.0..100.0);
         self.pos = Point2::new(
-            rng.gen_range(0.0..RIGHT_EDGE),
-            rng.gen_range(0.0..BOTTOM_EDGE));
+            rng.random_range(0.0..RIGHT_EDGE),
+            rng.random_range(0.0..BOTTOM_EDGE));
         self.vel = Point2::new(dir_c, dir_s) * speed;
         self.accel = Point2::default();
-        self.spin = rng.gen_range(-5.0..5.0);
-        self.heading = rng.gen_range(0.0..1.0);
+        self.spin = rng.random_range(-5.0..5.0);
+        self.heading = rng.random_range(0.0..1.0);
     }
 
     pub fn load_from_persist(value: PersistValue) -> Option<(Self, Option<u32>)> {
@@ -2142,9 +2142,9 @@ impl SimulationVM {
             for user in users.values_mut() {
                 if user.eid == 0 {
                     if let Some(index) = user.ship_index {
-                        let mut rng = rand::thread_rng();
+                        let mut rng = rand::rng();
                         let eid = loop {
-                            let candidate = rng.gen_range(1..=u32::MAX);
+                            let candidate = rng.random_range(1..=u32::MAX);
                             if !physics_entities.iter().any(|(eid, _)| *eid == candidate) {
                                 break candidate;
                             }
@@ -2528,8 +2528,8 @@ impl SimulationVM {
     }
 
     pub fn gen_eid(&self) -> u32 {
-        let mut rng = rand::thread_rng();
-        let mut eid = rng.gen_range(1..=u32::MAX);
+        let mut rng = rand::rng();
+        let mut eid = rng.random_range(1..=u32::MAX);
         let mut retry = 0;
         while
             self.display_entities.iter()
@@ -2537,7 +2537,7 @@ impl SimulationVM {
             || self.users.iter()
                 .any(|(_, u)| u.eid != 0 && u.eid == eid)
             {
-            eid = rng.gen_range(1..=u32::MAX);
+            eid = rng.random_range(1..=u32::MAX);
             retry += 1;
             if retry > 50 {
                 panic!("can not assign an eid");

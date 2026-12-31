@@ -963,15 +963,15 @@ mod tests {
     }
 
     #[test]
-    fn bank_header_distinguishes_default_active_and_override() {
+    fn bank_label_shows_default_active_override_and_unmapped() {
         let mut view = memory::MemoryView::default();
-        assert_eq!(bank_label(&view, 0), "Bank 0 default");
-        assert_eq!(bank_label(&view, MEM_BLOCK_START as u16), "Bank 0 active");
-        assert_eq!(bank_label(&view, 0x12), "Bank 2 active");
+        assert_eq!(bank_label(&view, 0), "00");
+        assert_eq!(bank_label(&view, MEM_BLOCK_START as u16), "00");
+        assert_eq!(bank_label(&view, 0x12), "02");
         view.bank_override = Some(0x11);
-        assert_eq!(bank_label(&view, 0), "Bank 1 viewed");
+        assert_eq!(bank_label(&view, 0), "01");
         view.bank_override = Some(0);
-        assert_eq!(bank_label(&view, 0x12), "Bank 0000 unmapped");
+        assert_eq!(bank_label(&view, 0x12), "??");
     }
 
     #[gpui_kit::test]
