@@ -1,9 +1,9 @@
 use std::{rc::Rc, sync::Arc};
 
-use gpui_kit::ScrollHandle;
-use meivm2::{
+use crate::meivm2::{
     MEM_BLOCK_END, MEM_BLOCK_START, MEM_PRIV_V_END, MEM_PRIV_V_START, SimulationVM, VMAccessPriv,
 };
+use gpui_kit::ScrollHandle;
 
 use super::{CodeAddress, CodeRegion, USER_ID, source_map::MappedWord};
 

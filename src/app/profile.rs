@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use meivm2::{MEM_PRIV_NV_END, MEM_PRIV_NV_START, PcSample};
+use crate::meivm2::{MEM_PRIV_NV_END, MEM_PRIV_NV_START, PcSample};
 
 use super::{code_address, source_map::CodeAddress};
 

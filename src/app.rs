@@ -8,20 +8,19 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::meivm2::{
+    MEM_BLOCK_END, MEM_BLOCK_START, MEM_BLOCK_WORDS, MEM_PRIV_NVT_END, MemoryBlock, SimulationVM,
+    VMAccessPriv, register::VMRegister,
+};
 use gpui_kit::base::StepAction;
 use gpui_kit::base::input::{
-    EditorControlClickEvent, GutterClickEvent, GutterDecoration, GutterDecorationCollection,
-    GutterDecorationShape, InputEvent, RangeDecoration, RangeDecorationCollection,
-    RangeDecorationStyle,
+    GutterColumn, GutterDecoration, GutterDecorationCollection, InputEvent,
+    LineDecorationCollection, RangeDecorationCollection, RopeExt as _,
 };
 use gpui_kit::component::Theme;
 use gpui_kit::component::input::{EditorState, InputState};
 use gpui_kit::{
     App, Context, Entity, Hsla, PathPromptOptions, Subscription, Task, Window, prelude::*, px,
-};
-use meivm2::{
-    MEM_BLOCK_END, MEM_BLOCK_START, MEM_BLOCK_WORDS, MEM_PRIV_NVT_END, MemoryBlock, SimulationVM,
-    VMAccessPriv, register::VMRegister,
 };
 use waveasm::{AssembledProgram, AssemblyDiagnostic, assemble, assemble_with_diagnostics};
 
@@ -34,7 +33,7 @@ mod syntax;
 mod theme;
 mod ui;
 
-use diagnostics::{compiler_diagnostics, compiler_error_underlines, compiler_range_highlights};
+use diagnostics::{compiler_diagnostics, compiler_range_highlights};
 use source_map::{CodeAddress, CodeRegion, source_line_range};
 
 const STATUS_HISTORY_LIMIT: usize = 1_000;
@@ -307,10 +306,17 @@ impl VmCore {
     }
 }
 
+/// A profile resolved to source rows.
 struct ProfileProjection {
-    heat: Vec<(Range<usize>, f32)>,
-    arrows: Vec<(Range<usize>, usize, bool)>,
+    heat: Vec<(usize, f32)>,
+    arrows: Vec<ProjectedArrow>,
     lanes: usize,
+}
+
+struct ProjectedArrow {
+    source: usize,
+    target: usize,
+    lane: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -345,10 +351,14 @@ impl VmRunState {
 
 pub(crate) struct WaveApp {
     editor: Entity<EditorState>,
+    /// Invisible in the editor, which only keeps the ranges in step with edits.
+    /// `ui::gutter` draws the breakpoints.
     breakpoint_decorations: GutterDecorationCollection,
-    jump_decorations: GutterDecorationCollection,
-    dynamic_jump_decorations: GutterDecorationCollection,
-    heat_decorations: GutterDecorationCollection,
+    hovered_gutter_row: Option<usize>,
+    jump_arrows: Vec<ui::JumpArrow>,
+    dynamic_jump_arrows: Vec<ui::JumpArrow>,
+    heat: Vec<(usize, Hsla)>,
+    execution_marker: Option<ui::ExecutionMarker>,
     static_jump_pairs: BTreeSet<(usize, usize)>,
     static_jump_lanes: usize,
     dynamic_jump_lanes: usize,
@@ -357,17 +367,13 @@ pub(crate) struct WaveApp {
     last_profile_draw: Instant,
     profile_job_generation: u64,
     profile_job_in_flight: Option<u64>,
-    bank_section_decorations: RangeDecorationCollection,
+    bank_section_decorations: LineDecorationCollection,
     tinted_bank: Option<u16>,
-    execution_line_decorations: RangeDecorationCollection,
-    active_line_decorations: RangeDecorationCollection,
+    execution_line_decorations: LineDecorationCollection,
+    active_line_decorations: LineDecorationCollection,
     synced_cursor: Option<usize>,
-    execution_gutter_decorations: GutterDecorationCollection,
     compiler_range_highlights: RangeDecorationCollection,
-    compiler_underlines: RangeDecorationCollection,
-    _breakpoint_subscription: Subscription,
     _editor_change_subscription: Subscription,
-    _editor_navigation_subscription: Subscription,
     _editor_cursor_subscription: Subscription,
     _window_activation_subscription: Subscription,
     modifier_watch: Option<Task<()>>,
@@ -389,6 +395,9 @@ pub(crate) struct WaveApp {
     layout_ready: bool,
     layout_generation: u64,
     layout_dirty: bool,
+    /// The last size corrections made, so that one which has no effect isn't repeated.
+    layout_corrections: Vec<ui::Correction>,
+    correcting_layout: bool,
     _layout_subscription: Subscription,
     _layout_quit_subscription: Subscription,
     _layout_release_subscription: Subscription,
@@ -445,66 +454,23 @@ impl WaveApp {
         });
         let (
             breakpoint_decorations,
-            jump_decorations,
-            dynamic_jump_decorations,
-            heat_decorations,
             bank_section_decorations,
             execution_line_decorations,
             active_line_decorations,
-            execution_gutter_decorations,
             compiler_range_highlights,
-            compiler_underlines,
         ) = editor.update(cx, |state, cx| {
-            state.set_gutter_decorations_width(px(HEAT_GUTTER_WIDTH), cx);
-            let execution_gutter = state.create_gutter_decorations_collection(Vec::new(), cx);
-            let breakpoints = state.create_gutter_decorations_collection(Vec::new(), cx);
-            let jumps = state.create_gutter_decorations_collection(Vec::new(), cx);
-            let dynamic_jumps = state.create_gutter_decorations_collection(Vec::new(), cx);
-            let heat = state.create_gutter_decorations_collection(Vec::new(), cx);
-            state.set_gutter_decorations_after_line_numbers_width(jump_gutter_width(0), cx);
-            let bank_sections = state.create_range_decorations_collection(Vec::new(), cx);
-            let execution_line = state.create_range_decorations_collection(Vec::new(), cx);
-            let active_line = state.create_range_decorations_collection(Vec::new(), cx);
-            let compiler_highlights = state.create_range_decorations_collection(Vec::new(), cx);
-            let compiler_underlines = state.create_range_decorations_collection(Vec::new(), cx);
+            // The strip for the jump arrows, beside the text.
+            state.set_gutter_order([GutterColumn::Decorations], cx);
+            state.set_gutter_decorations_width(jump_gutter_width(0), cx);
+            let no_tints = Rc::new(ui::RowTints::default());
             (
-                breakpoints,
-                jumps,
-                dynamic_jumps,
-                heat,
-                bank_sections,
-                execution_line,
-                active_line,
-                execution_gutter,
-                compiler_highlights,
-                compiler_underlines,
+                state.create_gutter_decorations_collection(Vec::new(), cx),
+                state.create_line_decorations_collection(no_tints.clone(), cx),
+                state.create_line_decorations_collection(no_tints.clone(), cx),
+                state.create_line_decorations_collection(no_tints, cx),
+                state.create_range_decorations_collection(Vec::new(), cx),
             )
         });
-        let click_decorations = breakpoint_decorations.clone();
-        let breakpoint_subscription =
-            cx.subscribe(&editor, move |this, _, event: &GutterClickEvent, cx| {
-                let breakpoint_color = gpui_kit::component::Theme::global(cx).danger;
-                let ranges = click_decorations.get_ranges(cx);
-                let already_set = ranges.iter().any(|range| range.start == event.range.start);
-                let decorations = ranges
-                    .into_iter()
-                    .filter(|range| range.start != event.range.start)
-                    .map(|range| {
-                        GutterDecoration::new(range)
-                            .with_color(breakpoint_color)
-                            .with_shape(GutterDecorationShape::LineNumberPill)
-                    })
-                    .chain((!already_set).then(|| {
-                        GutterDecoration::new(event.range.clone())
-                            .with_color(breakpoint_color)
-                            .with_shape(GutterDecorationShape::LineNumberPill)
-                    }))
-                    .collect();
-                click_decorations.set(decorations, cx);
-                this.sync_vm_breakpoints(cx);
-                this.update_execution_line(cx);
-            });
-        let changed_underlines = compiler_underlines.clone();
         let changed_highlights = compiler_range_highlights.clone();
         let editor_change_subscription =
             cx.subscribe(&editor, move |this, _, event: &InputEvent, cx| {
@@ -520,19 +486,11 @@ impl WaveApp {
                         .is_some_and(|source| this.editor.read(cx).text().to_string() == *source);
                     this.update_bank_section_tints(cx);
                     this.update_execution_line(cx);
-                    changed_underlines.clear(cx);
                     changed_highlights.clear(cx);
                     this.clear_jump_decorations(cx);
                     this.schedule_auto_compile(cx);
                 }
             });
-        let editor_navigation_subscription = cx.subscribe_in(
-            &editor,
-            window,
-            |this, _, event: &EditorControlClickEvent, window, cx| {
-                this.navigate_from_code(event.offset, window, cx);
-            },
-        );
         let editor_cursor_subscription = cx.observe(&editor, |this, _, cx| {
             this.sync_active_line(cx);
         });
@@ -584,7 +542,9 @@ impl WaveApp {
         let layout_subscription = cx.subscribe(
             &workspace.area,
             |this, _, event: &gpui_kit::component::dock::DockEvent, cx| {
-                if matches!(event, gpui_kit::component::dock::DockEvent::LayoutChanged) {
+                if matches!(event, gpui_kit::component::dock::DockEvent::LayoutChanged)
+                    && !this.correcting_layout
+                {
                     this.schedule_layout_save(cx);
                 }
             },
@@ -604,9 +564,11 @@ impl WaveApp {
         let mut app = Self {
             editor,
             breakpoint_decorations,
-            jump_decorations,
-            dynamic_jump_decorations,
-            heat_decorations,
+            hovered_gutter_row: None,
+            jump_arrows: Vec::new(),
+            dynamic_jump_arrows: Vec::new(),
+            heat: Vec::new(),
+            execution_marker: None,
             static_jump_pairs: BTreeSet::new(),
             static_jump_lanes: 0,
             dynamic_jump_lanes: 0,
@@ -620,12 +582,8 @@ impl WaveApp {
             execution_line_decorations,
             active_line_decorations,
             synced_cursor: None,
-            execution_gutter_decorations,
             compiler_range_highlights,
-            compiler_underlines,
-            _breakpoint_subscription: breakpoint_subscription,
             _editor_change_subscription: editor_change_subscription,
-            _editor_navigation_subscription: editor_navigation_subscription,
             _editor_cursor_subscription: editor_cursor_subscription,
             _window_activation_subscription: window_activation_subscription,
             modifier_watch: None,
@@ -647,6 +605,8 @@ impl WaveApp {
             layout_ready: false,
             layout_generation: 0,
             layout_dirty: false,
+            layout_corrections: Vec::new(),
+            correcting_layout: false,
             _layout_subscription: layout_subscription,
             _layout_quit_subscription: layout_quit_subscription,
             _layout_release_subscription: layout_release_subscription,
@@ -762,6 +722,27 @@ impl WaveApp {
             });
         })
         .detach();
+    }
+
+    fn apply_layout_corrections(
+        &mut self,
+        corrections: Vec<ui::Correction>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Corrections follow from the layout and the window, so they aren't a change by
+        // the user to save. The flag outlasts the events which the update emits.
+        self.correcting_layout = true;
+        self.workspace.area.update(cx, |area, cx| {
+            for correction in &corrections {
+                correction.apply(area, window, cx);
+            }
+        });
+        self.layout_corrections = corrections;
+        let this = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = this.update(cx, |this, _| this.correcting_layout = false);
+        });
     }
 
     fn save_layout(&mut self, cx: &mut App) {
@@ -1022,7 +1003,7 @@ impl WaveApp {
         match result {
             CompileResult::Compiled(compiled) => {
                 self.update_compiler_diagnostics(&source, &[], cx);
-                self.update_jump_decorations(&source, &compiled.jumps, cx);
+                self.update_jump_decorations(&compiled.jumps, cx);
                 if let Err(error) = &compiled.mapping {
                     self.pending_auto_program = None;
                     self.set_status(error.clone());
@@ -1066,13 +1047,9 @@ impl WaveApp {
         cx: &mut Context<Self>,
     ) {
         let diagnostics_to_apply = compiler_diagnostics(source, diagnostics);
-        let underline_color = Theme::global(cx).danger_foreground;
+        let error_color = Theme::global(cx).danger_foreground;
         self.compiler_range_highlights.set(
-            compiler_range_highlights(source, diagnostics, underline_color.alpha(0.18)),
-            cx,
-        );
-        self.compiler_underlines.set(
-            compiler_error_underlines(source, diagnostics, underline_color),
+            compiler_range_highlights(source, diagnostics, error_color.alpha(0.18)),
             cx,
         );
         self.editor.update(cx, |state, cx| {
@@ -1086,7 +1063,6 @@ impl WaveApp {
 
     fn update_jump_decorations(
         &mut self,
-        source: &str,
         jumps: &[source_map::LabelledJump],
         cx: &mut Context<Self>,
     ) {
@@ -1103,46 +1079,32 @@ impl WaveApp {
             .iter()
             .map(|jump| (jump.source_line, jump.target_line))
             .collect();
-        let width = jump_gutter_width(lane_count + self.dynamic_jump_lanes);
-        let decorations = jumps
+        self.jump_arrows = jumps
             .iter()
-            .filter_map(|jump| {
-                let source_range = source_line_range(source, jump.source_line)?;
-                let target_range = source_line_range(source, jump.target_line)?;
-                let color = jump_colors.color(jump.conditional, jump.switches_bank);
-                let (first, last) = if jump.source_line <= jump.target_line {
-                    (&source_range, &target_range)
-                } else {
-                    (&target_range, &source_range)
-                };
-
-                Some(
-                    GutterDecoration::new(first.start..last.end)
-                        .with_color(color)
-                        .with_shape(GutterDecorationShape::JumpArrow)
-                        .after_line_numbers()
-                        .with_lane(jump.lane)
-                        .with_jump_arrow_source_at_top(jump.source_line <= jump.target_line),
-                )
+            .map(|jump| ui::JumpArrow {
+                source: jump.source_line,
+                target: jump.target_line,
+                lane: jump.lane,
+                color: jump_colors.color(jump.conditional, jump.switches_bank),
             })
             .collect();
-        self.jump_decorations.set(decorations, cx);
-        self.editor.update(cx, |state, cx| {
-            state.set_gutter_decorations_after_line_numbers_width(width, cx);
-        });
+        self.sync_jump_gutter_width(cx);
         self.update_profile_decorations(cx);
     }
 
     fn clear_jump_decorations(&mut self, cx: &mut Context<Self>) {
-        self.jump_decorations.clear(cx);
+        self.jump_arrows.clear();
         self.static_jump_lanes = 0;
         self.static_jump_pairs.clear();
+        self.sync_jump_gutter_width(cx);
+    }
+
+    fn sync_jump_gutter_width(&mut self, cx: &mut Context<Self>) {
+        let width = jump_gutter_width(self.static_jump_lanes + self.dynamic_jump_lanes);
         self.editor.update(cx, |state, cx| {
-            state.set_gutter_decorations_after_line_numbers_width(
-                jump_gutter_width(self.dynamic_jump_lanes),
-                cx,
-            );
+            state.set_gutter_decorations_width(width, cx);
         });
+        cx.notify();
     }
 
     fn update_profile_decorations(&mut self, cx: &mut Context<Self>) {
@@ -1158,9 +1120,10 @@ impl WaveApp {
         let (Some(program), false) = (program, self.core.profile_is_empty()) else {
             self.profile_job_generation = self.profile_job_generation.wrapping_add(1);
             self.drawn_profile_revision = revision;
-            self.heat_decorations.clear(cx);
-            self.dynamic_jump_decorations.clear(cx);
+            self.heat.clear();
+            self.dynamic_jump_arrows.clear();
             self.set_dynamic_jump_lanes(0, cx);
+            cx.notify();
             return;
         };
         if self.profile_job_in_flight.is_some() {
@@ -1222,31 +1185,24 @@ impl WaveApp {
     }
 
     fn apply_profile_projection(&mut self, projection: ProfileProjection, cx: &mut Context<Self>) {
-        let heat = projection
+        self.heat = projection
             .heat
             .into_iter()
-            .map(|(range, intensity)| {
-                GutterDecoration::new(range)
-                    .with_color(theme::heat_color(intensity))
-                    .with_shape(GutterDecorationShape::Bar)
-            })
+            .map(|(row, intensity)| (row, theme::heat_color(intensity)))
             .collect();
-        self.heat_decorations.set(heat, cx);
         let color = theme::Palette::from_global(cx).jump_arrows.dynamic();
-        let decorations = projection
+        self.dynamic_jump_arrows = projection
             .arrows
             .into_iter()
-            .map(|(range, lane, source_at_top)| {
-                GutterDecoration::new(range)
-                    .with_color(color)
-                    .with_shape(GutterDecorationShape::JumpArrow)
-                    .after_line_numbers()
-                    .with_lane(self.static_jump_lanes + lane)
-                    .with_jump_arrow_source_at_top(source_at_top)
+            .map(|arrow| ui::JumpArrow {
+                source: arrow.source,
+                target: arrow.target,
+                lane: self.static_jump_lanes + arrow.lane,
+                color,
             })
             .collect();
-        self.dynamic_jump_decorations.set(decorations, cx);
         self.set_dynamic_jump_lanes(projection.lanes, cx);
+        cx.notify();
     }
 
     fn set_dynamic_jump_lanes(&mut self, lanes: usize, cx: &mut Context<Self>) {
@@ -1254,10 +1210,7 @@ impl WaveApp {
             return;
         }
         self.dynamic_jump_lanes = lanes;
-        let width = jump_gutter_width(self.static_jump_lanes + lanes);
-        self.editor.update(cx, |state, cx| {
-            state.set_gutter_decorations_after_line_numbers_width(width, cx);
-        });
+        self.sync_jump_gutter_width(cx);
     }
 
     fn load_compiled_program(
@@ -1386,17 +1339,8 @@ impl WaveApp {
         let line = line_at_offset(&source, cursor);
         let theme = gpui_kit::component::Theme::global(cx);
         let color = theme.foreground.alpha(0.05);
-        match source_line_range(&source, line) {
-            Some(range) => self.active_line_decorations.set(
-                vec![
-                    RangeDecoration::new(range)
-                        .with_style(RangeDecorationStyle::LineFill)
-                        .with_color(color),
-                ],
-                cx,
-            ),
-            None => self.active_line_decorations.clear(cx),
-        }
+        self.active_line_decorations
+            .set_provider(Rc::new(ui::RowTints(vec![(line..line + 1, color)])), cx);
         self.memory_view.selected = if self.loaded_source.as_deref() == Some(source.as_str()) {
             self.line_locations(&source, line)
         } else {
@@ -1731,6 +1675,34 @@ impl WaveApp {
         self.core.delay()
     }
 
+    /// The rows with a breakpoint, in order.
+    fn breakpoint_rows(&self, cx: &App) -> BTreeSet<usize> {
+        let ranges = self.breakpoint_decorations.get_ranges(cx);
+        let text = self.editor.read(cx).text();
+        ranges
+            .into_iter()
+            .map(|range| text.offset_to_point(range.start).row)
+            .collect()
+    }
+
+    fn toggle_breakpoint(&mut self, row: usize, cx: &mut Context<Self>) {
+        let mut rows = self.breakpoint_rows(cx);
+        if !rows.remove(&row) {
+            rows.insert(row);
+        }
+        let text = self.editor.read(cx).text();
+        let decorations = rows
+            .into_iter()
+            .map(|row| {
+                GutterDecoration::new(text.line_start_offset(row)..text.line_end_offset(row))
+                    .with_color(gpui_kit::transparent_black())
+            })
+            .collect();
+        self.breakpoint_decorations.set(decorations, cx);
+        self.sync_vm_breakpoints(cx);
+        self.update_execution_line(cx);
+    }
+
     fn breakpoint_addresses(&self, cx: &App) -> BTreeSet<CodeAddress> {
         let (Some(program), Some(source)) = (&self.program, self.loaded_source.as_deref()) else {
             return BTreeSet::new();
@@ -1777,8 +1749,9 @@ impl WaveApp {
             }
         };
         let theme = Theme::global(cx);
-        let decorations = bank_section_tints(&source, &regions, active_bank, theme.background);
-        self.bank_section_decorations.set(decorations, cx);
+        let tints = bank_section_tints(&source, &regions, active_bank, theme.background);
+        self.bank_section_decorations
+            .set_provider(Rc::new(tints), cx);
     }
 
     fn update_execution_line(&mut self, cx: &mut Context<Self>) {
@@ -1800,7 +1773,7 @@ impl WaveApp {
         } else {
             self.core.next_location()
         };
-        let range = self
+        let row = self
             .program
             .as_ref()
             .filter(|_| self.loaded_source.as_deref() == Some(source.as_str()))
@@ -1820,23 +1793,14 @@ impl WaveApp {
                         end,
                     )
                 })
-            })
-            .and_then(|line| source_line_range(&source, line));
+            });
 
-        if let Some(range) = range {
-            self.execution_line_decorations.set(
-                vec![
-                    RangeDecoration::new(range.clone())
-                        .with_style(RangeDecorationStyle::LineFill)
-                        .with_color(highlight_color),
-                ],
+        if let Some(row) = row {
+            self.execution_line_decorations.set_provider(
+                Rc::new(ui::RowTints(vec![(row..row + 1, highlight_color)])),
                 cx,
             );
-            let has_breakpoint = self
-                .breakpoint_decorations
-                .get_ranges(cx)
-                .iter()
-                .any(|breakpoint| breakpoint.start < range.end && range.start < breakpoint.end);
+            let has_breakpoint = self.breakpoint_rows(cx).contains(&row);
             let indicator_color = if has_breakpoint {
                 breakpoint_color
             } else {
@@ -1847,21 +1811,17 @@ impl WaveApp {
             } else {
                 accent_foreground
             };
-            let mut gutter_decoration = GutterDecoration::new(range.clone())
-                .with_color(indicator_color)
-                .with_shape(GutterDecorationShape::LineNumberIndicator);
-
-            if execution_delay > 0 {
-                gutter_decoration = gutter_decoration
-                    .with_line_number_text(execution_delay.to_string(), indicator_foreground);
-            }
-
-            self.execution_gutter_decorations
-                .set(vec![gutter_decoration], cx);
+            self.execution_marker = Some(ui::ExecutionMarker {
+                row,
+                color: indicator_color,
+                text: (execution_delay > 0)
+                    .then(|| (execution_delay.to_string().into(), indicator_foreground)),
+            });
         } else {
             self.execution_line_decorations.clear(cx);
-            self.execution_gutter_decorations.clear(cx);
+            self.execution_marker = None;
         }
+        cx.notify();
     }
 }
 
@@ -1870,33 +1830,36 @@ fn bank_section_tints(
     regions: &[Option<CodeRegion>],
     active_bank: Option<u16>,
     background: Hsla,
-) -> Vec<RangeDecoration> {
-    let mut sections: Vec<(u16, std::ops::Range<usize>)> = Vec::new();
-    let mut offset = 0;
-    for (line, region) in source.split_inclusive('\n').zip(regions) {
-        let end = offset + line.len();
+) -> ui::RowTints {
+    let mut sections: Vec<(u16, Range<usize>)> = Vec::new();
+    let line_count = source.split_inclusive('\n').count();
+    for (row, region) in regions.iter().enumerate().take(line_count) {
         if let Some(CodeRegion::Bank(bank)) = region {
-            if let Some((_, range)) = sections
+            if let Some((_, rows)) = sections
                 .last_mut()
-                .filter(|(previous, range)| previous == bank && range.end == offset)
+                .filter(|(previous, rows)| previous == bank && rows.end == row)
             {
-                range.end = end;
+                rows.end = row + 1;
             } else {
-                sections.push((*bank, offset..end));
+                sections.push((*bank, row..row + 1));
             }
         }
-        offset = end;
+    }
+    // The editor shows an empty row after a final newline.
+    if source.ends_with('\n')
+        && let Some((_, rows)) = sections.last_mut()
+        && rows.end == line_count
+    {
+        rows.end += 1;
     }
 
-    sections
-        .into_iter()
-        .filter(|(bank, _)| Some(*bank) != active_bank)
-        .map(|(_, range)| {
-            RangeDecoration::new(range)
-                .with_style(RangeDecorationStyle::LineFillWithTrailingEmptyLine)
-                .with_color(background.alpha(0.2))
-        })
-        .collect()
+    ui::RowTints(
+        sections
+            .into_iter()
+            .filter(|(bank, _)| Some(*bank) != active_bank)
+            .map(|(_, rows)| (rows, background.alpha(0.2)))
+            .collect(),
+    )
 }
 
 fn populate_preview_users(vm: &mut SimulationVM) {
@@ -1958,10 +1921,7 @@ fn build_profile_projection(
     let max_cycles = line_cycles.values().copied().max().unwrap_or(0).max(1) as f32;
     let heat = line_cycles
         .into_iter()
-        .filter_map(|(line, cycles)| {
-            let range = source_line_range(source, line)?;
-            Some((range, (cycles as f32).ln_1p() / max_cycles.ln_1p()))
-        })
+        .map(|(line, cycles)| (line, (cycles as f32).ln_1p() / max_cycles.ln_1p()))
         .collect();
 
     let mut groups = destinations
@@ -1992,20 +1952,11 @@ fn build_profile_projection(
                 lane_ends.len() - 1
             });
         lane_ends[lane] = last;
-        let Some(source_range) = source_line_range(source, source_line) else {
-            continue;
-        };
-        for target in targets {
-            let Some(target_range) = source_line_range(source, target) else {
-                continue;
-            };
-            let (top, bottom) = if source_line <= target {
-                (&source_range, &target_range)
-            } else {
-                (&target_range, &source_range)
-            };
-            arrows.push((top.start..bottom.end, lane, source_line <= target));
-        }
+        arrows.extend(targets.into_iter().map(|target| ProjectedArrow {
+            source: source_line,
+            target,
+            lane,
+        }));
     }
     ProfileProjection {
         heat,
@@ -2106,7 +2057,7 @@ fn line_at_offset(source: &str, offset: usize) -> usize {
 }
 
 fn code_address(address: u16, bank: u16) -> CodeAddress {
-    let region = if (MEM_PRIV_NVT_END..meivm2::MEM_PRIV_NV_END).contains(&address) {
+    let region = if (MEM_PRIV_NVT_END..crate::meivm2::MEM_PRIV_NV_END).contains(&address) {
         CodeRegion::Bank(bank)
     } else {
         CodeRegion::Private

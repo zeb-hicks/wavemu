@@ -21,21 +21,6 @@ pub(super) fn compiler_diagnostics(source: &str, errors: &[AssemblyDiagnostic]) 
         .collect()
 }
 
-pub(super) fn compiler_error_underlines(
-    source: &str,
-    errors: &[AssemblyDiagnostic],
-    color: gpui_kit::Hsla,
-) -> Vec<RangeDecoration> {
-    compiler_error_ranges(source, errors)
-        .into_iter()
-        .map(|range| {
-            RangeDecoration::new(range)
-                .with_style(RangeDecorationStyle::Underline)
-                .with_color(color)
-        })
-        .collect()
-}
-
 pub(super) fn compiler_range_highlights(
     source: &str,
     errors: &[AssemblyDiagnostic],

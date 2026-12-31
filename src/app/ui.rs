@@ -1,6 +1,8 @@
 mod components;
 mod debugger;
 mod dock;
+mod dock_limits;
+mod gutter;
 mod memory;
 mod overlay;
 mod source_link;
@@ -45,6 +47,7 @@ fn app_layout(
                 .flex_1()
                 .min_h(px(0.))
                 .child(app.workspace.area.clone())
+                .child(dock_limits::watch(cx.entity()))
                 .when(app.source_link.is_some(), |this| {
                     this.child(source_link::render(cx.entity()))
                 }),
@@ -180,4 +183,8 @@ fn execution_controls(
 }
 
 pub(super) use dock::{View as DockView, Workspace};
+pub(super) use dock_limits::Correction;
+pub(super) use gutter::{ExecutionMarker, JumpArrow, RowTints};
+#[cfg(test)]
+pub(super) use gutter::{GutterLayout, layout as gutter_layout};
 pub(super) use source_link::SourceLink;

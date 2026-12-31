@@ -1,4 +1,6 @@
 mod app;
+#[allow(warnings, clippy::all)]
+mod meivm2;
 
 use app::WaveApp;
 use gpui_kit::{App, WindowOptions, prelude::*, px, size};
@@ -12,7 +14,7 @@ fn main() {
         .run(|cx: &mut App| {
             gpui_kit::init(cx);
             app::install_theme(cx);
-            gpui_kit::open_window(
+            let window = gpui_kit::open_window(
                 WindowOptions {
                     window_min_size: Some(size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT))),
                     titlebar: Some(gpui_kit::TitlebarOptions {
@@ -23,8 +25,14 @@ fn main() {
                 },
                 cx,
                 |window, cx| cx.new(|cx| WaveApp::new(window, cx)),
-            )
-            .expect("failed to open Wave2 Emulator window");
+            );
+            cx.spawn(async move |_| {
+                if let Err(error) = window.await {
+                    eprintln!("failed to open Wave2 Emulator window: {error:#}");
+                    std::process::exit(1);
+                }
+            })
+            .detach();
         });
 }
 

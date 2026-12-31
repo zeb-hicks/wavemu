@@ -113,7 +113,8 @@ pub(super) fn loaded_word_map(
         let end = match region {
             CodeRegion::Private => private_code_end,
             CodeRegion::Bank(bank) => {
-                meivm2::MEM_PRIV_NVT_END + program.banks.get(&bank).map_or(0, Vec::len) as u16
+                crate::meivm2::MEM_PRIV_NVT_END
+                    + program.banks.get(&bank).map_or(0, Vec::len) as u16
             }
         };
         for (&address, &line) in &entries {
@@ -186,7 +187,7 @@ pub(super) fn loaded_word_map(
             };
             let base = match region {
                 CodeRegion::Private => super::CODE_START,
-                CodeRegion::Bank(_) => meivm2::MEM_PRIV_NVT_END,
+                CodeRegion::Bank(_) => crate::meivm2::MEM_PRIV_NVT_END,
             };
             let offset = address.checked_sub(base).ok_or_else(|| {
                 format!(
@@ -504,7 +505,11 @@ pub(super) fn label_lines_above(source: &str, line: usize) -> Vec<usize> {
     let lines = source.lines().collect::<Vec<_>>();
     let mut labels = Vec::new();
     for index in (0..line.min(lines.len())).rev() {
-        let text = lines[index].split([';', '#']).next().unwrap_or_default().trim();
+        let text = lines[index]
+            .split([';', '#'])
+            .next()
+            .unwrap_or_default()
+            .trim();
         if text.is_empty() {
             continue;
         }

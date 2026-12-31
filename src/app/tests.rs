@@ -1,5 +1,5 @@
 use super::*;
-use gpui_kit::base::input::Position;
+use gpui_kit::base::input::{Position, RangeDecorationStyle};
 use waveasm::assemble;
 
 #[gpui_kit::test]
@@ -77,12 +77,11 @@ fn alt_view_clears_when_window_deactivates(cx: &mut gpui_kit::TestAppContext) {
     cx.run_until_parked();
     app.read_with(cx, |app, _| assert!(app.alt_view));
     cx.update(|_, cx| {
-        let other = cx
-            .open_window(WindowOptions::default(), |_, cx| cx.new(|_| OtherWindow))
-            .unwrap();
-        other
-            .update(cx, |_, window, _| window.activate_window())
-            .unwrap();
+        cx.open_window(WindowOptions::default(), |window, cx| {
+            window.activate_window();
+            cx.new(|_| OtherWindow)
+        })
+        .detach();
     });
     cx.run_until_parked();
     app.read_with(cx, |app, _| {
@@ -437,11 +436,6 @@ fn compiler_error_spans_map_to_utf16_editor_positions() {
     );
 
     let red = gpui_kit::Hsla::from(gpui_kit::rgb(0xef4444));
-    let underlines = compiler_error_underlines(source, std::slice::from_ref(&error), red);
-    assert_eq!(underlines[0].range(), &(5..8));
-    assert_eq!(underlines[0].style(), RangeDecorationStyle::Underline);
-    assert_eq!(underlines[0].color(), Some(red));
-
     let highlights =
         compiler_range_highlights(source, std::slice::from_ref(&error), red.alpha(0.18));
     assert_eq!(highlights[0].range(), &(5..8));
@@ -471,15 +465,15 @@ fn boid_example_queries_signatures_and_uses_forward_engine_only() {
     vm.tick(0);
     {
         let (_, phy, _) = vm.get_user_and_ship_mut(USER_ID).unwrap();
-        phy.pos = meivm2::vectormath::Point2::new(100.0, 100.0);
-        phy.vel = meivm2::vectormath::Point2::default();
+        phy.pos = crate::meivm2::vectormath::Point2::new(100.0, 100.0);
+        phy.vel = crate::meivm2::vectormath::Point2::default();
         phy.heading = 0.0;
         phy.spin = 0.0;
     }
     {
         let (_, phy, _) = vm.get_user_and_ship_mut(1).unwrap();
-        phy.pos = meivm2::vectormath::Point2::new(200.0, 100.0);
-        phy.vel = meivm2::vectormath::Point2::default();
+        phy.pos = crate::meivm2::vectormath::Point2::new(200.0, 100.0);
+        phy.vel = crate::meivm2::vectormath::Point2::default();
         phy.heading = 0.0;
         phy.spin = 0.0;
     }
@@ -568,7 +562,7 @@ fn volatile_memory_executes_and_survives_program_reload() {
     }
     user.proc.cval[0].x = 0x1234;
     user.proc.cval[0].y = 0x2345;
-    user.proc.cval[1].x = meivm2::MEM_PRIV_V_END - 1;
+    user.proc.cval[1].x = crate::meivm2::MEM_PRIV_V_END - 1;
     user.proc.ins_ptr.x = 0x900;
     vm.user_run(USER_ID);
     vm.tick(40);
@@ -681,29 +675,26 @@ fn bank_section_tints_follow_regions_and_selected_bank() {
     let regions = source_map::source_regions(source).unwrap();
     let background = gpui_kit::Hsla::from(gpui_kit::rgb(0x123456));
     let sections = bank_section_tints(source, &regions, Some(0x11), background);
-    assert_eq!(sections.len(), 1);
-    assert_eq!(&source[sections[0].range().clone()], ".bank 2\nnop\n");
-    assert_eq!(sections[0].color(), Some(background.alpha(0.2)));
-    assert!(
-        sections
-            .iter()
-            .all(|section| section.style() == RangeDecorationStyle::LineFillWithTrailingEmptyLine)
-    );
+    let tint = background.alpha(0.2);
+    assert_eq!(sections, ui::RowTints(vec![(8..10, tint)]));
 
     let switched = bank_section_tints(source, &regions, Some(0x12), background);
-    assert_eq!(
-        switched
-            .iter()
-            .map(|section| &source[section.range().clone()])
-            .collect::<Vec<_>>(),
-        [".bank 1\n:é\n\nnop\n", ".bank $1\nhalt\n"]
-    );
+    assert_eq!(switched, ui::RowTints(vec![(4..8, tint), (10..12, tint)]));
     let unselected = bank_section_tints(source, &regions, None, background);
-    assert_eq!(unselected.len(), 3);
-    assert!(
-        unselected
-            .iter()
-            .all(|section| section.color() == Some(background.alpha(0.2)))
+    assert_eq!(
+        unselected,
+        ui::RowTints(vec![(4..8, tint), (8..10, tint), (10..12, tint)])
+    );
+}
+
+#[test]
+fn bank_section_tints_cover_the_empty_row_after_a_final_newline() {
+    let source = ".code\nnop\n.bank 0\nnop\n";
+    let regions = source_map::source_regions(source).unwrap();
+    let color = gpui_kit::Hsla::from(gpui_kit::rgb(0x123456));
+    assert_eq!(
+        bank_section_tints(source, &regions, None, color),
+        ui::RowTints(vec![(2..5, color.alpha(0.2))])
     );
 }
 
@@ -712,10 +703,14 @@ fn bank_section_tints_cover_final_section_without_a_newline() {
     let source = ".bank 0\nnop";
     let regions = source_map::source_regions(source).unwrap();
     let color = gpui_kit::Hsla::from(gpui_kit::rgb(0x123456));
-    let sections = bank_section_tints(source, &regions, None, color);
-    assert_eq!(sections.len(), 1);
-    assert_eq!(sections[0].range(), &(0..source.len()));
-    assert!(bank_section_tints(source, &regions, Some(0x10), color).is_empty());
+    assert_eq!(
+        bank_section_tints(source, &regions, None, color),
+        ui::RowTints(vec![(0..2, color.alpha(0.2))])
+    );
+    assert_eq!(
+        bank_section_tints(source, &regions, Some(0x10), color),
+        ui::RowTints::default()
+    );
 }
 
 #[test]
@@ -2256,6 +2251,68 @@ fn memory_panel_maximum_applies_to_a_split_and_survives_resize(cx: &mut gpui_kit
 }
 
 #[gpui_kit::test]
+fn panel_minimums_are_restored_when_a_drag_ends_without_a_save(cx: &mut gpui_kit::TestAppContext) {
+    use gpui_kit::component::dock::PanelInfo;
+    use gpui_kit::{Modifiers, MouseButton, point};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        install_theme(cx);
+    });
+    let (app, cx) = cx.add_window_view(WaveApp::new);
+    cx.simulate_resize(gpui_kit::size(px(1400.), px(900.)));
+    let settle = |cx: &mut gpui_kit::VisualTestContext| {
+        for _ in 0..6 {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        }
+    };
+    // The widths of the two columns: code above status, and the CPU panels.
+    let columns = |cx: &mut gpui_kit::VisualTestContext| {
+        app.read_with(cx, |app, cx| {
+            match app.workspace.area.read(cx).dump(cx).center.info {
+                PanelInfo::Stack { sizes, .. } => (f32::from(sizes[0]), f32::from(sizes[1])),
+                other => panic!("the center is not split: {other:?}"),
+            }
+        })
+    };
+    settle(cx);
+    let (left, right) = columns(cx);
+    assert!(right > 399., "{right}");
+    app.read_with(cx, |app, _| {
+        assert!(app.layout_corrections.is_empty(), "the layout has settled");
+        assert_eq!(app.layout_generation, 0, "corrections are not saved");
+    });
+
+    let divider = point(px(left), px(300.));
+    cx.simulate_mouse_down(divider, MouseButton::Left, Modifiers::none());
+    for distance in [10., 250.] {
+        cx.simulate_mouse_move(
+            point(divider.x + px(distance), divider.y),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+    }
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let (_, dragged) = columns(cx);
+    assert!(
+        dragged < 200.,
+        "limits don't apply during a drag: {dragged}"
+    );
+    cx.simulate_mouse_up(
+        point(divider.x + px(250.), divider.y),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    settle(cx);
+    let (_, right) = columns(cx);
+    assert!((right - 400.).abs() < 1., "{right}");
+    app.read_with(cx, |app, _| {
+        assert!(app.layout_corrections.is_empty());
+        assert!(!app.correcting_layout);
+    });
+}
+
+#[gpui_kit::test]
 fn panel_title_bar_buttons_maximize_restore_and_close(cx: &mut gpui_kit::TestAppContext) {
     use gpui_kit::{Modifiers, MouseButton};
 
@@ -2734,7 +2791,7 @@ fn flocking_example_pages_phases_into_banks() {
 
 #[test]
 fn flocking_example_aligns_a_flock_with_forward_thrust_only() {
-    use meivm2::vectormath::Point2;
+    use crate::meivm2::vectormath::Point2;
 
     const SHIPS: u64 = 8;
     let program = assemble(FLOCKING_SAMPLE).unwrap();
@@ -2856,16 +2913,19 @@ fn profiling_draws_heat_and_computed_jump_destinations(cx: &mut gpui_kit::TestAp
         });
     });
     cx.run_until_parked();
-    app.read_with(cx, |app, cx| {
-        let line = |index: usize| source_line_range(source, index).unwrap();
-        let heat = app.heat_decorations.get_ranges(cx);
+    app.read_with(cx, |app, _| {
+        let heat = app.heat.iter().map(|(row, _)| *row).collect::<Vec<_>>();
         assert_eq!(app.drawn_profile_revision, app.core.profile.revision());
-        assert!(heat.contains(&line(1)));
-        assert!(heat.contains(&line(2)));
-        assert!(!heat.contains(&line(3)), "skipped nops never execute");
+        assert!(heat.contains(&1));
+        assert!(heat.contains(&2));
+        assert!(!heat.contains(&3), "skipped nops never execute");
 
-        let arrows = app.dynamic_jump_decorations.get_ranges(cx);
-        assert_eq!(arrows, vec![line(2).start..line(6).end]);
+        let arrows = app
+            .dynamic_jump_arrows
+            .iter()
+            .map(|arrow| (arrow.source, arrow.target))
+            .collect::<Vec<_>>();
+        assert_eq!(arrows, [(2, 6)]);
         assert_eq!(app.dynamic_jump_lanes, 1);
     });
 
@@ -2878,8 +2938,176 @@ fn profiling_draws_heat_and_computed_jump_destinations(cx: &mut gpui_kit::TestAp
         });
     });
     cx.run_until_parked();
-    app.read_with(cx, |app, cx| {
-        assert!(app.heat_decorations.get_ranges(cx).is_empty());
-        assert!(app.dynamic_jump_decorations.get_ranges(cx).is_empty());
+    app.read_with(cx, |app, _| {
+        assert!(app.heat.is_empty());
+        assert!(app.dynamic_jump_arrows.is_empty());
     });
+}
+
+fn draw_gutter(
+    app: &Entity<WaveApp>,
+    cx: &mut gpui_kit::VisualTestContext,
+) -> (Option<ui::GutterLayout>, gpui_kit::Bounds<gpui_kit::Pixels>) {
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    cx.update(|window, cx| {
+        let state = app.read(cx);
+        let input = state.editor.read(cx).input_bounds();
+        (ui::gutter_layout(state, input, window, cx), input)
+    })
+}
+
+#[gpui_kit::test]
+fn clicking_a_line_number_toggles_a_breakpoint_which_follows_edits(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use gpui_kit::{Modifiers, point};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        install_theme(cx);
+    });
+    let (app, cx) = cx.add_window_view(WaveApp::new);
+    cx.simulate_resize(gpui_kit::size(px(1400.), px(900.)));
+    let source = ".code\nnop\nset r0, $1234\nhalt\n";
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.editor
+                .update(cx, |editor, cx| editor.set_value(source, window, cx));
+            app.compile_and_load(cx);
+        });
+    });
+    cx.run_until_parked();
+    let (layout, _) = draw_gutter(&app, cx);
+    let layout = layout.expect("the editor is laid out");
+    assert!(layout.pills.is_empty());
+    let row = app.read_with(cx, |app, cx| app.editor.read(cx).row_bounds(2).unwrap());
+    let number = point(layout.numbers.center().x, row.center().y);
+    let cursor = app.read_with(cx, |app, cx| app.editor.read(cx).cursor());
+
+    cx.simulate_mouse_move(number, None, Modifiers::none());
+    app.read_with(cx, |app, _| assert_eq!(app.hovered_gutter_row, Some(2)));
+    cx.simulate_click(number, Modifiers::none());
+    app.read_with(cx, |app, cx| {
+        assert_eq!(app.breakpoint_rows(cx), BTreeSet::from([2]));
+        assert_eq!(app.breakpoint_addresses(cx).len(), 1);
+        assert_eq!(app.editor.read(cx).cursor(), cursor, "the caret stays put");
+    });
+
+    cx.simulate_mouse_move(
+        point(row.right() - px(40.), row.center().y),
+        None,
+        Modifiers::none(),
+    );
+    app.read_with(cx, |app, _| assert_eq!(app.hovered_gutter_row, None));
+    let (layout, _) = draw_gutter(&app, cx);
+    let layout = layout.unwrap();
+    assert_eq!(layout.pills.len(), 1);
+    assert_eq!(layout.pills[0].row, 2);
+    assert!(row.contains(&layout.pills[0].bounds.center()));
+
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.editor.update(cx, |editor, cx| {
+                editor.set_cursor_position(Position::new(0, 0), window, cx);
+                editor.insert("; note\n", window, cx);
+            });
+        });
+    });
+    app.read_with(cx, |app, cx| {
+        assert_eq!(app.breakpoint_rows(cx), BTreeSet::from([3]));
+    });
+    draw_gutter(&app, cx);
+    let moved = app.read_with(cx, |app, cx| app.editor.read(cx).row_bounds(3).unwrap());
+    cx.simulate_click(point(number.x, moved.center().y), Modifiers::none());
+    app.read_with(cx, |app, cx| assert!(app.breakpoint_rows(cx).is_empty()));
+}
+
+#[gpui_kit::test]
+fn control_clicking_code_navigates_and_moves_the_caret(cx: &mut gpui_kit::TestAppContext) {
+    use gpui_kit::{Modifiers, point};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        install_theme(cx);
+    });
+    let (app, cx) = cx.add_window_view(WaveApp::new);
+    cx.simulate_resize(gpui_kit::size(px(1400.), px(900.)));
+    let source = ".code\nnop\nset r0, $1234\nhalt\n";
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.editor
+                .update(cx, |editor, cx| editor.set_value(source, window, cx));
+            app.compile_and_load(cx);
+            // The link is only kept while both views are visible.
+            app.workspace.split_source_views(window, cx);
+        });
+    });
+    cx.run_until_parked();
+    draw_gutter(&app, cx);
+    let offset = source.find("$1234").unwrap();
+    let caret = app.read_with(cx, |app, cx| {
+        app.editor
+            .read(cx)
+            .range_to_bounds(&(offset..offset))
+            .unwrap()
+    });
+    let position = point(caret.left() + px(1.), caret.center().y);
+
+    cx.simulate_click(position, Modifiers::control());
+    cx.run_until_parked();
+    app.read_with(cx, |app, cx| {
+        assert_eq!(app.editor.read(cx).cursor(), offset);
+        assert!(app.source_link.is_some());
+        assert!(app.workspace.is_selected(ui::DockView::Memory, cx));
+    });
+}
+
+#[gpui_kit::test]
+fn gutter_marks_follow_scrolling(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        install_theme(cx);
+    });
+    let (app, cx) = cx.add_window_view(WaveApp::new);
+    cx.simulate_resize(gpui_kit::size(px(1400.), px(900.)));
+    let source = format!(".code\n:top\n{}jmp :top\n", "nop\n".repeat(100));
+    let last = 102;
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.editor
+                .update(cx, |editor, cx| editor.set_value(source, window, cx));
+            app.compile_and_load(cx);
+        });
+    });
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.jump_arrows.len(), 1);
+        assert_eq!(
+            (app.jump_arrows[0].source, app.jump_arrows[0].target),
+            (last, 1)
+        );
+        assert_eq!(app.execution_marker.as_ref().unwrap().row, 2);
+    });
+    let (layout, input) = draw_gutter(&app, cx);
+    let layout = layout.unwrap();
+    assert!(layout.indicator.is_some());
+    // The far end of the arrow is out of view, below the editor.
+    assert_eq!(layout.arrows.len(), 1);
+    assert!(layout.arrows[0].target_y < input.bottom());
+    assert!(layout.arrows[0].source_y > input.bottom());
+
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.editor.update(cx, |editor, cx| {
+                editor.set_cursor_position(Position::new(last as u32, 0), window, cx);
+            });
+        });
+    });
+    draw_gutter(&app, cx);
+    let (layout, input) = draw_gutter(&app, cx);
+    let layout = layout.unwrap();
+    assert!(layout.indicator.is_none(), "the next instruction is above");
+    assert_eq!(layout.arrows.len(), 1);
+    assert!(layout.arrows[0].target_y < input.top());
+    assert!(layout.arrows[0].source_y < input.bottom());
 }

@@ -1,4 +1,0 @@
-[submodule "vendor/MeiVM2"]
-	path = vendor/MeiVM2
-	url = https://github.com/zeb-hicks/MeiVM2
-	branch = emulator

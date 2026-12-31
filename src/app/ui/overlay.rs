@@ -1,12 +1,12 @@
 use std::{cell::RefCell, rc::Rc};
 
+#[cfg(test)]
+use crate::meivm2::SimulationVM;
 use gpui_kit::{
     Bounds, Context, DragMoveEvent, Empty, IntoElement, MouseButton, MouseDownEvent,
     MouseMoveEvent, PathBuilder, Pixels, Point, Render, Window, canvas, div, point, prelude::*, px,
     relative, rgb,
 };
-#[cfg(test)]
-use meivm2::SimulationVM;
 
 use crate::app::{ActiveOverlayGrab, ShipState, WaveApp, theme::Palette};
 
@@ -404,7 +404,7 @@ mod tests {
 
     #[test]
     fn snapshots_include_only_spawned_ships_and_use_user_color() {
-        let mut vm = meivm2::SimulationVM::new();
+        let mut vm = crate::meivm2::SimulationVM::new();
         vm.make_user(7).set_color(0xff0000);
         assert!(ship_snapshots(&mut vm).is_empty());
 

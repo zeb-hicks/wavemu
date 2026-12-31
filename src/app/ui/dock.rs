@@ -1,17 +1,18 @@
 use std::{collections::HashMap, sync::Arc};
 
+use gpui_kit::component::button::Button;
 use gpui_kit::component::dock::{
-    BasePanel, DockArea, DockLayout, DockPlacement, DockSkin, Panel, PanelEvent, PanelId,
-    panel_handle, register_panel,
+    BasePanel, DockArea, DockLayout, DockPlacement, DockSkin, Panel, PanelControl, PanelEvent,
+    PanelId, panel_handle, register_panel,
 };
-use gpui_kit::component::input::Editor;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::{
     App, Context, Entity, EntityId, EventEmitter, FocusHandle, Focusable, Global, IntoElement,
-    Render, ScrollHandle, Subscription, WeakEntity, Window, div, prelude::*, px, relative, size,
+    Render, ScrollHandle, Subscription, WeakEntity, Window, div, prelude::*, px, size,
 };
+use gpui_kit_assets::IconName;
 
-use super::{debugger, memory, overlay};
+use super::{debugger, gutter, memory, overlay};
 use crate::app::{WaveApp, theme::Palette};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,7 +65,7 @@ impl View {
         }
     }
 
-    fn minimum_size(self) -> gpui_kit::Size<gpui_kit::Pixels> {
+    pub(super) fn minimum_size(self) -> gpui_kit::Size<gpui_kit::Pixels> {
         let (width, height) = match self {
             Self::Code => (320., 180.),
             Self::Memory => (236., 160.),
@@ -77,7 +78,7 @@ impl View {
         size(px(width), px(height))
     }
 
-    fn maximum_size(self) -> gpui_kit::Size<gpui_kit::Pixels> {
+    pub(super) fn maximum_size(self) -> gpui_kit::Size<gpui_kit::Pixels> {
         let (width, height) = match self {
             Self::Code => (f32::INFINITY, f32::INFINITY),
             Self::Memory => (236., f32::INFINITY),
@@ -110,12 +111,6 @@ impl Workspace {
     ) -> Self {
         let (area, skin) = DockSkin::dock_area("workspace", Some(1), window, cx);
         skin.set_close_button_visible(true, cx);
-        area.update(cx, |area, cx| {
-            for view in View::ALL {
-                area.set_panel_minimum(view.name(), view.minimum_size(), cx);
-                area.set_panel_maximum(view.name(), view.maximum_size(), cx);
-            }
-        });
         if cx.try_global::<WorkspaceRegistry>().is_none() {
             cx.set_global(WorkspaceRegistry {
                 panels: HashMap::new(),
@@ -292,12 +287,16 @@ impl Workspace {
 
     pub(in crate::app) fn toggle(&self, view: View, window: &mut Window, cx: &mut App) {
         if self.contains(view, cx) {
-            let panel = self.panels[view.index()].clone();
-            self.area
-                .update(cx, |area, cx| area.remove_panel(panel, window, cx));
+            self.hide(view, window, cx);
         } else {
             self.show(view, window, cx);
         }
+    }
+
+    fn hide(&self, view: View, window: &mut Window, cx: &mut App) {
+        let panel = self.panels[view.index()].clone();
+        self.area
+            .update(cx, |area, cx| area.remove_panel(panel, window, cx));
     }
 }
 
@@ -421,6 +420,27 @@ impl Panel for WorkspacePanel {
     fn inner_padding(&self, _: &App) -> bool {
         false
     }
+
+    fn zoom_control(&self, _: &App) -> Option<PanelControl> {
+        Some(PanelControl::Toolbar)
+    }
+
+    fn toolbar_buttons(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<Vec<Button>> {
+        let app = self.app.clone();
+        let view = self.view;
+        Some(vec![
+            Button::new("close-panel")
+                .icon(IconName::Close)
+                .tooltip("Close")
+                .debug_selector(|| "dock-tab-bar-close-control".into())
+                .on_click(move |_, window, cx| {
+                    let _ = app.update(cx, |app, cx| {
+                        app.workspace.hide(view, window, cx);
+                        cx.notify();
+                    });
+                }),
+        ])
+    }
 }
 
 impl Render for WorkspacePanel {
@@ -437,10 +457,7 @@ impl Render for WorkspacePanel {
         app.update(cx, |app, cx| {
             let palette = Palette::from_global(cx);
             match view {
-                View::Code => Editor::new(&app.editor)
-                    .h(relative(1.))
-                    .bordered(false)
-                    .into_any_element(),
+                View::Code => gutter::render(app, cx).into_any_element(),
                 View::Memory => memory::render(app, &palette, window, cx).into_any_element(),
                 View::Overlay => overlay::render(app, &palette, cx).into_any_element(),
                 View::Cpu => div()

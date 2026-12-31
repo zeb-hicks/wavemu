@@ -1,2 +1,4 @@
 /target
+# Written by the vendored MeiVM2 persistence test.
+/test_previous_state.state
 **/target

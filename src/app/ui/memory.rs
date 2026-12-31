@@ -1,5 +1,6 @@
 use std::ops::Range;
 
+use crate::meivm2::{MEM_BLOCK_END, MEM_BLOCK_START};
 use gpui_kit::component::Icon;
 use gpui_kit::component::Theme;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
@@ -9,7 +10,6 @@ use gpui_kit::{
     Window, canvas, div, fill, point, prelude::*, px, size,
 };
 use gpui_kit_assets::IconName;
-use meivm2::{MEM_BLOCK_END, MEM_BLOCK_START};
 
 use crate::app::{
     CodeAddress, CodeRegion, VmRunState, WaveApp,
@@ -1244,7 +1244,7 @@ mod tests {
 
     #[test]
     fn groups_follow_the_current_module_mapping() {
-        let mut vm = meivm2::SimulationVM::new();
+        let mut vm = crate::meivm2::SimulationVM::new();
         vm.make_user(USER_ID);
         let snapshot = memory::MemorySnapshot::capture(&vm, [true; SECTIONS.len()], 0);
         assert_eq!(grouping(&snapshot, 0x304), VectorGrouping::TripleLast);

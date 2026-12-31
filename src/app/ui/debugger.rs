@@ -1,8 +1,8 @@
+use crate::meivm2::RadModule;
 use gpui_kit::{
     Context, Div, Hsla, IntoElement, MouseButton, PathBuilder, Window, canvas, div, point,
     prelude::*, px,
 };
-use meivm2::RadModule;
 
 use crate::app::{WaveApp, theme::Palette};
 
@@ -760,7 +760,7 @@ fn rotation_sweep_radians(rotation_speed: i16) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use meivm2::RadModule;
+    use crate::meivm2::RadModule;
 
     use super::{
         HeadingCommand, MAX_ROTATION_SWEEP, MIN_ROTATION_SWEEP, RadarContact, engine_flag_states,
