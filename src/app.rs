@@ -30,6 +30,9 @@ mod diagnostics;
 mod layout;
 mod memory;
 mod profile;
+mod public_vm;
+mod remote;
+mod session;
 mod source_map;
 mod syntax;
 mod theme;
@@ -483,6 +486,7 @@ pub(crate) struct WaveApp {
     tick_rate_input: Entity<InputState>,
     tick_rate: u32,
     program: Option<AssembledProgram>,
+    public_vm: public_vm::PublicVm,
     source_regions: Vec<Option<CodeRegion>>,
     private_code_end: u16,
     loaded_word_map: Vec<source_map::MappedWord>,
@@ -703,6 +707,7 @@ impl WaveApp {
             tick_rate_input,
             tick_rate: DEFAULT_TICK_RATE,
             program: None,
+            public_vm: public_vm::PublicVm::new(),
             source_regions: Vec::new(),
             private_code_end: CODE_START,
             loaded_word_map: Vec::new(),
@@ -1752,18 +1757,22 @@ impl WaveApp {
         cx.notify();
     }
 
+    /// Says what to do first if the loaded program isn't the one in the editor.
+    fn program_not_current(&self, action: &str, cx: &Context<Self>) -> Option<String> {
+        if self.program.is_none() {
+            return Some(format!("Assemble a program before {action} it."));
+        }
+        let source = self.editor.read(cx).text().to_string();
+        (self.loaded_source.as_deref() != Some(source.as_str()))
+            .then(|| format!("Assemble the current source before {action} it."))
+    }
+
     fn run(&mut self, cx: &mut Context<Self>) {
         if self.run_state == VmRunState::Running {
             return;
         }
-        if self.program.is_none() {
-            self.set_status("Assemble a program before running it.".to_owned());
-            cx.notify();
-            return;
-        }
-        let source = self.editor.read(cx).text().to_string();
-        if self.loaded_source.as_deref() != Some(source.as_str()) {
-            self.set_status("Assemble the current source before running it.".to_owned());
+        if let Some(reason) = self.program_not_current("running", cx) {
+            self.set_status(reason);
             cx.notify();
             return;
         }

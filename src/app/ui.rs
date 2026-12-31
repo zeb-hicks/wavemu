@@ -5,6 +5,7 @@ mod dock_limits;
 mod gutter;
 mod memory;
 mod overlay;
+mod remote;
 mod source_link;
 mod waver;
 
@@ -42,6 +43,7 @@ fn app_layout(
         .bg(palette.background)
         .text_color(palette.foreground)
         .child(toolbar(app, window, cx, palette))
+        .children(remote::challenge(app, palette))
         .child(
             div()
                 .relative()
@@ -96,8 +98,9 @@ fn file_controls(app: &WaveApp, cx: &mut Context<WaveApp>, palette: &Palette) ->
                 .on_click(cx.listener(|this, _, _, cx| this.save_file_as(cx))),
         )
         .child(div().w(px(1.)).h(px(24.)).bg(palette.border))
-        .child(Button::new("auth").label("Auth"))
-        .child(Button::new("upload").label("Upload"))
+        .child(remote::auth_button(app, cx))
+        .child(remote::upload_button(app, cx))
+        .child(remote::menu(app, cx))
         .child(views_menu(cx))
 }
 

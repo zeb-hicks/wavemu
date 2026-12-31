@@ -97,6 +97,113 @@ fn alt_view_clears_when_window_deactivates(cx: &mut gpui_kit::TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn the_public_vm_controls_follow_the_connection(cx: &mut gpui_kit::TestAppContext) {
+    use public_vm::Connection;
+    use remote::{Command, Control, Event};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        install_theme(cx);
+    });
+    let (app, cx) = cx.add_window_view(WaveApp::new);
+    cx.simulate_resize(gpui_kit::size(px(1400.), px(900.)));
+    cx.run_until_parked();
+    let dir = std::env::temp_dir().join(format!(
+        "wavemu-login-{}-{:x}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    let session_path = dir.join("session.json");
+    session::write(&session_path, "expired-token").unwrap();
+    // Stands in for the connection's thread.
+    let (sender, commands) = std::sync::mpsc::channel();
+    app.update(cx, |app, cx| {
+        app.public_vm.session_path = Some(session_path.clone());
+        app.public_vm.connection = Connection::Connecting;
+        app.public_vm.commands = Some(sender.clone());
+        app.handle_public_vm_event(Event::Challenge("!vm auth a b c d".to_owned()), cx);
+    });
+    let click = |cx: &mut gpui_kit::VisualTestContext, name: &'static str| {
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let position = cx.debug_bounds(name).unwrap().center();
+        cx.simulate_click(position, gpui_kit::Modifiers::none());
+        cx.run_until_parked();
+    };
+
+    assert_eq!(session::read(&session_path), Ok(None));
+    click(cx, "copy-challenge");
+    let copied = cx.update(|_, cx| cx.read_from_clipboard()).unwrap();
+    assert_eq!(copied.text().as_deref(), Some("!vm auth a b c d"));
+    click(cx, "upload");
+    assert!(commands.try_recv().is_err(), "not logged in yet");
+
+    app.update(cx, |app, cx| {
+        let token = "secret-token".to_owned();
+        app.handle_public_vm_event(Event::LoggedIn { token }, cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("auth-challenge").is_none());
+    assert_eq!(
+        session::read(&session_path),
+        Ok(Some("secret-token".to_owned()))
+    );
+
+    click(cx, "upload");
+    let Ok(Command::Upload(program)) = commands.try_recv() else {
+        panic!("expected an upload");
+    };
+    app.update(cx, |app, cx| {
+        assert_eq!(Some(&*program), app.program.as_ref());
+        // Neither another upload nor anything else may interfere.
+        app.upload(cx);
+        app.control_public_vm(Control::Run, cx);
+        app.log_out(cx);
+        assert!(commands.try_recv().is_err());
+        assert_eq!(app.public_vm.connection, Connection::LoggedIn);
+        app.handle_public_vm_event(Event::Progress(1, 2), cx);
+        assert_eq!(app.public_vm.upload, Some((1, 2)));
+        app.handle_public_vm_event(Event::UploadFailed("It failed.".to_owned()), cx);
+        assert_eq!(app.status, "It failed.");
+        app.control_public_vm(Control::Halt, cx);
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::Control(Control::Halt))
+        ));
+    });
+
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.editor.update(cx, |editor, cx| {
+                editor.set_value(".code\nnop\n", window, cx);
+            });
+            app.upload(cx);
+            assert!(commands.try_recv().is_err());
+            assert_eq!(
+                app.status,
+                "Assemble the current source before uploading it."
+            );
+
+            app.log_out(cx);
+            assert_eq!(app.public_vm.connection, Connection::Offline);
+            assert!(app.public_vm.commands.is_none());
+            app.public_vm.connection = Connection::Connecting;
+            app.public_vm_events_ended(cx);
+            assert_eq!(app.public_vm.connection, Connection::Offline);
+            assert!(app.status.contains("unexpectedly"));
+            assert!(
+                app.status_history
+                    .iter()
+                    .all(|entry| !entry.message.contains("token"))
+            );
+        });
+    });
+    assert_eq!(session::read(&session_path), Ok(None));
+    std::fs::remove_dir(&dir).unwrap();
+}
+
+#[gpui_kit::test]
 fn background_compilation_applies_only_the_latest_source(cx: &mut gpui_kit::TestAppContext) {
     cx.update(|cx| {
         gpui_kit::init(cx);

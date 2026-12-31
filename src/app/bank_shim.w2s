@@ -1,0 +1,18 @@
+; Copies a quarter of a bank from program memory, for `remote.rs`, which writes the
+; words at $0080 and sets r0 to r2 before each run.
+;
+; r0.x  ID of the bank to write to
+; r1.x  where in the bank window to put the words
+; r2    copied to r6 once the words are in place
+.code
+set r3, $0311         ; the bank select register
+mov [r3.x], r0.x
+set r4, $0080
+:copy
+mov r5, [r4.x+]
+mov [r1.x+], r5
+set r3, $0100
+eq.w r3, r3, r4       ; r3.x = $ffff once the last word is copied
+jeq r3, :copy
+mov r6, r2
+halt
