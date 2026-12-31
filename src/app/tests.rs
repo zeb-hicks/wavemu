@@ -417,12 +417,11 @@ fn reports_upstream_parser_diagnostics() {
 #[test]
 fn compiler_error_spans_map_to_utf16_editor_positions() {
     let source = "😀 bad\nnext";
-    let error = AssemblyDiagnostic {
+    let error = SourceError {
         message: "invalid token".to_owned(),
-        formatted_message: "invalid token\n  program.w2s:1:0  bad".to_owned(),
         span: 5..8,
     };
-    let diagnostics = compiler_diagnostics(source, std::slice::from_ref(&error));
+    let diagnostics = compiler_diagnostics(source, std::slice::from_ref(&error), "test");
 
     assert_eq!(
         diagnostics[0].range,
@@ -1487,7 +1486,7 @@ fn memory_paints_latest_vm_value_on_the_next_update(cx: &mut gpui_kit::TestAppCo
     cx.update(|window, cx| {
         app.update(cx, |app, cx| {
             app.memory_view.painted_words.borrow_mut().clear();
-            app.workspace.show(ui::DockView::Code, window, cx);
+            app.workspace.show(ui::DockView::Assembly, window, cx);
             cx.notify();
         });
         window.draw(cx).clear(cx);
@@ -1709,7 +1708,7 @@ fn memory_cell_control_click_navigates_to_the_pointed_word(cx: &mut gpui_kit::Te
     );
     cx.update(|window, cx| window.draw(cx).clear(cx));
     app.read_with(cx, |app, cx| {
-        assert!(app.workspace.is_selected(ui::DockView::Code, cx));
+        assert!(app.workspace.is_selected(ui::DockView::Assembly, cx));
         assert_eq!(&source[app.editor.read(cx).selected_range()], "0002");
     });
 }
@@ -1915,7 +1914,7 @@ fn joined_memory_cell_control_click_uses_pointed_word(cx: &mut gpui_kit::TestApp
     );
     cx.update(|window, cx| window.draw(cx).clear(cx));
     app.read_with(cx, |app, cx| {
-        assert!(app.workspace.is_selected(ui::DockView::Code, cx));
+        assert!(app.workspace.is_selected(ui::DockView::Assembly, cx));
         assert_eq!(&source[app.editor.read(cx).selected_range()], "0003");
     });
 }
@@ -2165,6 +2164,268 @@ fn loaded_word_mapping_excludes_overwritten_data_and_trampolines() {
     assert!(at(end)[0].generated);
 }
 
+fn open_app(
+    cx: &mut gpui_kit::TestAppContext,
+) -> (Entity<WaveApp>, &mut gpui_kit::VisualTestContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        install_theme(cx);
+    });
+    let (app, cx) = cx.add_window_view(WaveApp::new);
+    cx.run_until_parked();
+    (app, cx)
+}
+
+fn set_waver(app: &Entity<WaveApp>, source: &str, cx: &mut gpui_kit::VisualTestContext) {
+    let source = source.to_owned();
+    cx.update(|window, cx| {
+        let editor = app.read(cx).waver.editor.clone();
+        editor.update(cx, |editor, cx| editor.replace_all(source, window, cx));
+    });
+}
+
+fn compile_waver(app: &Entity<WaveApp>, cx: &mut gpui_kit::VisualTestContext) {
+    cx.update(|_, cx| app.update(cx, |app, cx| app.compile_waver(cx)));
+    cx.run_until_parked();
+}
+
+fn assembly_text(app: &Entity<WaveApp>, cx: &mut gpui_kit::VisualTestContext) -> String {
+    app.read_with(cx, |app, cx| app.editor.read(cx).text().to_string())
+}
+
+const WAVER_STORE: &str = "entry {\n    store(0x900, 42);\n    halt();\n}\n";
+
+#[gpui_kit::test]
+fn compiling_waver_replaces_and_loads_the_assembly(cx: &mut gpui_kit::TestAppContext) {
+    let (app, cx) = open_app(cx);
+    let before = assembly_text(&app, cx);
+    set_waver(&app, WAVER_STORE, cx);
+    cx.update(|_, cx| {
+        app.update(cx, |app, cx| {
+            app.current_file = Some("handwritten.w2s".into());
+            app.toggle_breakpoint(0, cx);
+            app.run(cx);
+            assert_eq!(app.run_state, VmRunState::Running);
+        });
+    });
+    compile_waver(&app, cx);
+
+    let assembly = assembly_text(&app, cx);
+    assert!(assembly.contains("; store(0x900, 42);"));
+    cx.update(|_, cx| {
+        app.update(cx, |app, cx| {
+            assert_eq!(app.loaded_source.as_deref(), Some(assembly.as_str()));
+            assert_eq!(app.run_state, VmRunState::Halted);
+            assert_eq!(app.current_file, None, "Save must not overwrite the file");
+            assert!(app.breakpoint_rows(cx).is_empty());
+            assert!(!app.load_next_change);
+            app.core.run();
+            app.core.tick(200, None);
+            let user = app.core.vm.find_user(USER_ID).unwrap();
+            assert_eq!(user.read_priv(0, 0x900), 42);
+
+            app.current_file = Some("generated.w2s".into());
+        });
+    });
+
+    // Compiling the same source again reloads it, and the file still belongs to it.
+    compile_waver(&app, cx);
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.current_file, Some("generated.w2s".into()));
+        let user = app.core.vm.find_user(USER_ID).unwrap();
+        assert_ne!(user.read_priv(0, CODE_START), 0);
+        assert_eq!(user.proc.ins_ptr.x, CODE_START);
+    });
+
+    cx.update(|window, cx| {
+        let editor = app.read(cx).editor.clone();
+        editor.update(cx, |editor, cx| editor.focus(window, cx));
+        window.draw(cx).clear(cx);
+    });
+    cx.simulate_keystrokes("ctrl-z");
+    assert_eq!(assembly_text(&app, cx), before);
+}
+
+#[gpui_kit::test]
+fn waver_errors_leave_the_program_alone(cx: &mut gpui_kit::TestAppContext) {
+    let (app, cx) = open_app(cx);
+    let before = assembly_text(&app, cx);
+    set_waver(&app, "entry {\n    missing();\n}\n", cx);
+    let errors = |app: &Entity<WaveApp>, cx: &mut gpui_kit::VisualTestContext| {
+        app.read_with(cx, |app, cx| {
+            app.waver.error_highlights.get_ranges(cx).len()
+        })
+    };
+    assert_eq!(errors(&app, cx), 0);
+    cx.executor().advance_clock(AUTO_COMPILE_DEBOUNCE);
+    cx.run_until_parked();
+    assert_eq!(errors(&app, cx), 1, "errors are shown while typing");
+
+    compile_waver(&app, cx);
+    assert_eq!(assembly_text(&app, cx), before);
+    app.read_with(cx, |app, _| {
+        assert!(app.status.starts_with("Waver line 2: "), "{}", app.status);
+        assert_eq!(app.loaded_source.as_deref(), Some(before.as_str()));
+    });
+
+    set_waver(&app, WAVER_STORE, cx);
+    assert_eq!(errors(&app, cx), 0);
+}
+
+#[gpui_kit::test]
+fn waver_compilation_is_dropped_if_the_source_changes(cx: &mut gpui_kit::TestAppContext) {
+    let (app, cx) = open_app(cx);
+    let before = assembly_text(&app, cx);
+    cx.update(|_, cx| app.update(cx, |app, cx| app.compile_waver(cx)));
+    set_waver(&app, WAVER_STORE, cx);
+    cx.run_until_parked();
+    assert_eq!(assembly_text(&app, cx), before);
+}
+
+#[gpui_kit::test]
+fn stepping_marks_the_waver_statement(cx: &mut gpui_kit::TestAppContext) {
+    let (app, cx) = open_app(cx);
+    set_waver(&app, WAVER_STORE, cx);
+    compile_waver(&app, cx);
+    let mut rows = Vec::new();
+    cx.update(|_, cx| {
+        app.update(cx, |app, cx| {
+            for _ in 0..200 {
+                rows.extend(app.waver.executing_rows.clone());
+                app.step(cx);
+            }
+        });
+    });
+    rows.dedup();
+    assert_eq!(rows, [0..1, 1..2, 2..3]);
+
+    cx.update(|_, cx| app.update(cx, |app, cx| app.restart(cx)));
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.waver.executing_rows, Some(0..1));
+    });
+    set_waver(&app, "entry {}", cx);
+    app.read_with(cx, |app, _| assert_eq!(app.waver.executing_rows, None));
+}
+
+#[gpui_kit::test]
+fn control_enter_compiles_waver_without_inserting_a_line(cx: &mut gpui_kit::TestAppContext) {
+    let (app, cx) = open_app(cx);
+    set_waver(&app, WAVER_STORE, cx);
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.workspace.show(ui::DockView::Waver, window, cx);
+            app.waver
+                .editor
+                .update(cx, |editor, cx| editor.focus(window, cx));
+        });
+        window.draw(cx).clear(cx);
+    });
+    cx.simulate_keystrokes("ctrl-enter");
+    cx.run_until_parked();
+    assert!(assembly_text(&app, cx).contains("; store(0x900, 42);"));
+    app.read_with(cx, |app, cx| {
+        assert_eq!(app.waver.editor.read(cx).text().to_string(), WAVER_STORE);
+        assert_eq!(app.active_document, Document::Waver);
+    });
+}
+
+#[gpui_kit::test]
+fn typing_waver_offers_completions(cx: &mut gpui_kit::TestAppContext) {
+    let (app, cx) = open_app(cx);
+    set_waver(&app, "", cx);
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.workspace.show(ui::DockView::Waver, window, cx);
+            app.waver
+                .editor
+                .update(cx, |editor, cx| editor.focus(window, cx));
+        });
+        window.draw(cx).clear(cx);
+    });
+    cx.simulate_input("ent");
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    cx.simulate_keystrokes("enter");
+    app.read_with(cx, |app, cx| {
+        assert_eq!(app.waver.editor.read(cx).text().to_string(), "entry");
+    });
+}
+
+#[gpui_kit::test]
+fn files_open_and_save_in_their_own_editor(cx: &mut gpui_kit::TestAppContext) {
+    let (app, cx) = open_app(cx);
+    let directory = std::env::temp_dir().join(format!("wavemu-files-test-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let waver = directory.join("program.WVR");
+    let assembly = directory.join("program.w2s");
+    let before = assembly_text(&app, cx);
+    let load = |path: &Path, source: &str, cx: &mut gpui_kit::VisualTestContext| {
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.load_document(path.to_owned(), source.to_owned(), window, cx);
+            });
+        });
+        cx.run_until_parked();
+    };
+    let save = |cx: &mut gpui_kit::VisualTestContext| {
+        cx.update(|_, cx| app.update(cx, |app, cx| app.save_file(cx)));
+        cx.run_until_parked();
+    };
+
+    load(&waver, WAVER_STORE, cx);
+    assert_eq!(assembly_text(&app, cx), before, "opening does not compile");
+    app.read_with(cx, |app, cx| {
+        assert!(app.workspace.is_selected(ui::DockView::Waver, cx));
+    });
+    save(cx);
+    assert_eq!(std::fs::read_to_string(&waver).unwrap(), WAVER_STORE);
+    assert!(!assembly.exists());
+
+    load(&assembly, ".code\nhalt\n", cx);
+    save(cx);
+    assert_eq!(std::fs::read_to_string(&assembly).unwrap(), ".code\nhalt\n");
+
+    // Selecting a tab is enough to choose what Save applies to.
+    set_waver(&app, "entry {}", cx);
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            assert_eq!(app.active_document, Document::Assembly);
+            app.workspace.show(ui::DockView::Waver, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    save(cx);
+    assert_eq!(std::fs::read_to_string(&waver).unwrap(), "entry {}");
+
+    std::fs::remove_file(waver).unwrap();
+    std::fs::remove_file(assembly).unwrap();
+    std::fs::remove_dir(directory).unwrap();
+}
+
+#[gpui_kit::test]
+fn layouts_saved_before_the_waver_view_still_load(cx: &mut gpui_kit::TestAppContext) {
+    let (app, cx) = open_app(cx);
+    let file = std::env::temp_dir().join(format!("wavemu-old-layout-{}.json", std::process::id()));
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.workspace.toggle(ui::DockView::Waver, window, cx);
+            let state = app.workspace.area.read(cx).dump(cx);
+            let text = serde_json::to_string(&state).unwrap();
+            assert!(text.contains("wave.code") && !text.contains("wave.waver"));
+            std::fs::write(&file, text).unwrap();
+            app.workspace.reset(window, cx);
+            let state = layout::read(&file).unwrap().unwrap();
+            app.workspace
+                .area
+                .update(cx, |area, cx| area.load(state, window, cx).unwrap());
+            assert!(app.workspace.contains(ui::DockView::Assembly, cx));
+            app.workspace.toggle(ui::DockView::Waver, window, cx);
+            assert!(app.workspace.is_selected(ui::DockView::Waver, cx));
+        });
+    });
+    std::fs::remove_file(file).unwrap();
+}
+
 #[gpui_kit::test]
 fn dock_views_can_be_closed_reopened_and_reset(cx: &mut gpui_kit::TestAppContext) {
     cx.update(|cx| {
@@ -2177,7 +2438,7 @@ fn dock_views_can_be_closed_reopened_and_reset(cx: &mut gpui_kit::TestAppContext
             for view in ui::DockView::ALL {
                 assert!(app.workspace.contains(view, cx));
             }
-            assert!(app.workspace.is_selected(ui::DockView::Code, cx));
+            assert!(app.workspace.is_selected(ui::DockView::Assembly, cx));
             assert!(app.workspace.is_selected(ui::DockView::Status, cx));
             for view in ui::DockView::ALL {
                 app.workspace.toggle(view, window, cx);
@@ -2191,7 +2452,7 @@ fn dock_views_can_be_closed_reopened_and_reset(cx: &mut gpui_kit::TestAppContext
             for view in ui::DockView::ALL {
                 assert!(app.workspace.contains(view, cx));
             }
-            assert!(app.workspace.is_selected(ui::DockView::Code, cx));
+            assert!(app.workspace.is_selected(ui::DockView::Assembly, cx));
             assert!(!app.workspace.is_selected(ui::DockView::Memory, cx));
         });
         window.draw(cx).clear(cx);
@@ -2392,8 +2653,8 @@ fn dragging_a_dock_tab_reorders_views(cx: &mut gpui_kit::TestAppContext) {
     let (app, cx) = cx.add_window_view(WaveApp::new);
     cx.simulate_resize(gpui_kit::size(px(1400.), px(900.)));
     cx.update(|window, cx| window.draw(cx).clear(cx));
-    let source = cx.debug_bounds("dock-tab-2").expect("overlay tab").center();
-    let target = cx.debug_bounds("dock-tab-1").expect("memory tab").center();
+    let source = cx.debug_bounds("dock-tab-3").expect("overlay tab").center();
+    let target = cx.debug_bounds("dock-tab-2").expect("memory tab").center();
     cx.simulate_mouse_down(source, MouseButton::Left, Modifiers::none());
     cx.simulate_mouse_move(
         point(source.x + px(10.), source.y),
@@ -2408,7 +2669,7 @@ fn dragging_a_dock_tab_reorders_views(cx: &mut gpui_kit::TestAppContext) {
         let state = app.workspace.area.read(cx).dump(cx);
         assert_eq!(
             tab_names(&state.center).unwrap(),
-            ["wave.code", "wave.overlay", "wave.memory"]
+            ["wave.code", "wave.waver", "wave.overlay", "wave.memory"]
         );
     });
 }
@@ -2431,7 +2692,7 @@ fn hiding_the_overlay_releases_its_grab(cx: &mut gpui_kit::TestAppContext) {
         app.update(cx, |app, cx| {
             app.overlay_grab = Some(ActiveOverlayGrab::new(USER_ID, (0., 0.), (0., 0.)));
             app.hovered_ship = Some(USER_ID);
-            app.workspace.show(ui::DockView::Code, window, cx);
+            app.workspace.show(ui::DockView::Assembly, window, cx);
         });
         window.draw(cx).clear(cx);
     });

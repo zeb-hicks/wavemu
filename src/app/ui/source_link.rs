@@ -553,7 +553,7 @@ mod tests {
         cx.update(|window, cx| {
             app.update(cx, |app, cx| {
                 app.workspace
-                    .zoom_view(super::super::DockView::Code, window, cx);
+                    .zoom_view(super::super::DockView::Assembly, window, cx);
                 assert!(!app.workspace.source_views_visible(cx));
             });
             window.draw(cx).clear(cx);

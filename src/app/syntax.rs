@@ -31,31 +31,127 @@ impl InputHighlighter for Wave2Highlighter {
         range: &Range<usize>,
         resolver: &dyn HighlightStyleResolver,
     ) -> Vec<(Range<usize>, HighlightStyle)> {
-        let mut styles = Vec::new();
-        let mut cursor = range.start;
-
-        for (highlight_range, name) in self.highlights.iter().filter(|(highlight_range, _)| {
-            highlight_range.start < range.end && highlight_range.end > range.start
-        }) {
-            let start = highlight_range.start.max(cursor);
-            let end = highlight_range.end.min(range.end);
-            if cursor < start {
-                styles.push((cursor..start, HighlightStyle::default()));
-            }
-            if start < end {
-                styles.push((start..end, resolver.style(name).unwrap_or_default()));
-                cursor = end;
-            }
-        }
-
-        if cursor < range.end {
-            styles.push((cursor..range.end, HighlightStyle::default()));
-        }
-        styles
+        resolve_styles(&self.highlights, range, resolver)
     }
 
     fn fold_ranges(&self, _text: &Rope) -> Vec<FoldRange> {
         Vec::new()
+    }
+}
+
+#[derive(Default)]
+pub(super) struct WaverHighlighter {
+    highlights: Vec<(Range<usize>, &'static str)>,
+}
+
+impl InputHighlighter for WaverHighlighter {
+    fn language(&self) -> SharedString {
+        "waver".into()
+    }
+
+    fn update(
+        &mut self,
+        _edit: Option<InputEdit>,
+        text: &Rope,
+        _folding: bool,
+        _window: &mut Window,
+        _cx: &mut Context<EditorState>,
+    ) {
+        self.highlights = tokenize_waver(&text.to_string());
+    }
+
+    fn styles(
+        &self,
+        range: &Range<usize>,
+        resolver: &dyn HighlightStyleResolver,
+    ) -> Vec<(Range<usize>, HighlightStyle)> {
+        resolve_styles(&self.highlights, range, resolver)
+    }
+
+    fn fold_ranges(&self, _text: &Rope) -> Vec<FoldRange> {
+        Vec::new()
+    }
+}
+
+/// Styles for all of `range`, with the default style between highlights.
+fn resolve_styles(
+    highlights: &[(Range<usize>, &'static str)],
+    range: &Range<usize>,
+    resolver: &dyn HighlightStyleResolver,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let mut styles = Vec::new();
+    let mut cursor = range.start;
+
+    for (highlight_range, name) in highlights.iter().filter(|(highlight_range, _)| {
+        highlight_range.start < range.end && highlight_range.end > range.start
+    }) {
+        let start = highlight_range.start.max(cursor);
+        let end = highlight_range.end.min(range.end);
+        if cursor < start {
+            styles.push((cursor..start, HighlightStyle::default()));
+        }
+        if start < end {
+            styles.push((start..end, resolver.style(name).unwrap_or_default()));
+            cursor = end;
+        }
+    }
+
+    if cursor < range.end {
+        styles.push((cursor..range.end, HighlightStyle::default()));
+    }
+    styles
+}
+
+fn tokenize_waver(source: &str) -> Vec<(Range<usize>, &'static str)> {
+    let bytes = source.as_bytes();
+    let mut highlights = Vec::new();
+    let mut offset = 0;
+    let mut after_dot = false;
+    while offset < bytes.len() {
+        let start = offset;
+        let rest = &bytes[start..];
+        let style = if rest.starts_with(b"//") {
+            offset = source[start..]
+                .find('\n')
+                .map_or(bytes.len(), |end| start + end);
+            Some("comment")
+        } else if rest.starts_with(b"/*") {
+            offset = source[start + 2..]
+                .find("*/")
+                .map_or(bytes.len(), |end| start + 2 + end + 2);
+            Some("comment")
+        } else if rest[0].is_ascii_digit() {
+            offset = identifier_end(bytes, start);
+            Some("number")
+        } else if is_identifier_start(rest[0]) {
+            offset = identifier_end(bytes, start);
+            let word = &source[start..offset];
+            if after_dot && is_swizzle(word) {
+                Some("property")
+            } else {
+                waver_word_style(word)
+            }
+        } else {
+            offset += source[start..].chars().next().map_or(1, char::len_utf8);
+            b"+-*/%&|^!<>=".contains(&rest[0]).then_some("operator")
+        };
+        if !rest[0].is_ascii_whitespace() {
+            after_dot = rest[0] == b'.';
+        }
+        if let Some(style) = style {
+            highlights.push((start..offset, style));
+        }
+    }
+    highlights
+}
+
+fn waver_word_style(word: &str) -> Option<&'static str> {
+    match word {
+        "fn" | "entry" | "const" | "let" | "if" | "else" | "return" | "loop" | "while"
+        | "break" => Some("keyword"),
+        "word" | "vec2" | "vec3" | "vec4" | "list" => Some("type"),
+        "store" | "load" | "halt" | "sleep" => Some("label"),
+        _ => None,
     }
 }
 
@@ -410,7 +506,7 @@ fn is_instruction(word: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::tokenize;
+    use super::{tokenize, tokenize_waver};
 
     fn highlighted_token<'a>(
         source: &'a str,
@@ -476,6 +572,32 @@ mod tests {
                 .count(),
             3
         );
+    }
+
+    #[test]
+    fn highlights_waver_syntax() {
+        let source = "/* let é\nloop */ const N: word = 0x1f; // end\nentry { let v = v.yx; x += store(N); }\n/* open";
+        let highlights = tokenize_waver(source);
+        for (token, style) in [
+            ("/* let é\nloop */", "comment"),
+            ("const", "keyword"),
+            ("word", "type"),
+            ("0x1f", "number"),
+            ("// end", "comment"),
+            ("entry", "keyword"),
+            ("yx", "property"),
+            ("+", "operator"),
+            ("store", "label"),
+            ("/* open", "comment"),
+        ] {
+            assert_eq!(
+                highlighted_token(source, &highlights, token),
+                Some(style),
+                "{token}"
+            );
+        }
+        assert_eq!(highlighted_token(source, &highlights, "x"), None);
+        assert_eq!(highlighted_token(source, &highlights, "loop"), None);
     }
 
     #[test]

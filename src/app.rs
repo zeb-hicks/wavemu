@@ -20,10 +20,12 @@ use gpui_kit::base::input::{
 use gpui_kit::component::Theme;
 use gpui_kit::component::input::{EditorState, InputState};
 use gpui_kit::{
-    App, Context, Entity, Hsla, PathPromptOptions, Subscription, Task, Window, prelude::*, px,
+    App, AsyncApp, Context, Entity, Hsla, PathPromptOptions, Subscription, Task, Window,
+    prelude::*, px,
 };
 use waveasm::{AssembledProgram, AssemblyDiagnostic, assemble, assemble_with_diagnostics};
 
+mod completion;
 mod diagnostics;
 mod layout;
 mod memory;
@@ -32,8 +34,9 @@ mod source_map;
 mod syntax;
 mod theme;
 mod ui;
+mod waver;
 
-use diagnostics::{compiler_diagnostics, compiler_range_highlights};
+use diagnostics::{SourceError, compiler_diagnostics, compiler_range_highlights};
 use source_map::{CodeAddress, CodeRegion, source_line_range};
 
 const STATUS_HISTORY_LIMIT: usize = 1_000;
@@ -44,6 +47,7 @@ struct StatusEntry {
 }
 
 const SAMPLE: &str = include_str!("../examples/sample.w2s");
+const WAVER_SAMPLE: &str = include_str!("../examples/sample.wvr");
 const BOIDS_SAMPLE: &str = include_str!("../examples/flash.w2s");
 const USER_ID: u64 = 0;
 const CODE_START: u16 = 0x0040;
@@ -349,8 +353,106 @@ impl VmRunState {
     }
 }
 
-pub(crate) struct WaveApp {
+/// The two sources which can be opened and saved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Document {
+    Assembly,
+    Waver,
+}
+
+impl Document {
+    fn for_path(path: &Path) -> Self {
+        if path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("wvr"))
+        {
+            Self::Waver
+        } else {
+            Self::Assembly
+        }
+    }
+
+    fn default_name(self) -> &'static str {
+        match self {
+            Self::Assembly => "program.w2s",
+            Self::Waver => "program.wvr",
+        }
+    }
+
+    fn view(self) -> ui::DockView {
+        match self {
+            Self::Assembly => ui::DockView::Assembly,
+            Self::Waver => ui::DockView::Waver,
+        }
+    }
+}
+
+struct WaverState {
     editor: Entity<EditorState>,
+    current_file: Option<PathBuf>,
+    error_highlights: RangeDecorationCollection,
+    execution_line_decorations: LineDecorationCollection,
+    /// The rows which the current instruction was generated from.
+    executing_rows: Option<Range<usize>>,
+    /// Identifies the latest check or compilation. Results of older ones are dropped.
+    generation: u64,
+    output: Option<waver::WaverOutput>,
+    _editor_subscription: Subscription,
+}
+
+impl WaverState {
+    fn new(window: &mut Window, cx: &mut Context<WaveApp>) -> Self {
+        let editor = cx.new(|cx| {
+            let mut state = EditorState::new(window, cx)
+                .language("waver")
+                .default_value(WAVER_SAMPLE);
+            state.set_highlighter_factory(
+                Rc::new(|language| {
+                    (language == "waver")
+                        .then(|| Box::new(syntax::WaverHighlighter::default()) as _)
+                }),
+                cx,
+            );
+            state.lsp_mut().completion_provider = Some(Rc::new(completion::WaverCompletions));
+            state
+        });
+        let (error_highlights, execution_line_decorations) = editor.update(cx, |state, cx| {
+            (
+                state.create_range_decorations_collection(Vec::new(), cx),
+                state.create_line_decorations_collection(Rc::new(ui::RowTints::default()), cx),
+            )
+        });
+        let editor_subscription =
+            cx.subscribe(&editor, |this, _, event: &InputEvent, cx| match event {
+                InputEvent::Change => {
+                    this.waver.error_highlights.clear(cx);
+                    this.update_execution_line(cx);
+                    this.schedule_waver_check(cx);
+                }
+                InputEvent::Focus => this.set_active_document(Document::Waver, cx),
+                _ => {}
+            });
+        Self {
+            editor,
+            current_file: None,
+            error_highlights,
+            execution_line_decorations,
+            executing_rows: None,
+            generation: 0,
+            output: None,
+            _editor_subscription: editor_subscription,
+        }
+    }
+}
+
+pub(crate) struct WaveApp {
+    /// Holds the assembly.
+    editor: Entity<EditorState>,
+    waver: WaverState,
+    /// The document which Save applies to.
+    active_document: Document,
+    /// The next change to the assembly is compiler output, to load without delay.
+    load_next_change: bool,
     /// Invisible in the editor, which only keeps the ranges in step with edits.
     /// `ui::gutter` draws the breakpoints.
     breakpoint_decorations: GutterDecorationCollection,
@@ -474,6 +576,9 @@ impl WaveApp {
         let changed_highlights = compiler_range_highlights.clone();
         let editor_change_subscription =
             cx.subscribe(&editor, move |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Focus) {
+                    this.set_active_document(Document::Assembly, cx);
+                }
                 if matches!(event, InputEvent::Change) {
                     this.source_link = None;
                     this.memory_view.selected.clear();
@@ -488,7 +593,11 @@ impl WaveApp {
                     this.update_execution_line(cx);
                     changed_highlights.clear(cx);
                     this.clear_jump_decorations(cx);
-                    this.schedule_auto_compile(cx);
+                    if std::mem::take(&mut this.load_next_change) {
+                        this.compile_and_load(cx);
+                    } else {
+                        this.schedule_auto_compile(cx);
+                    }
                 }
             });
         let editor_cursor_subscription = cx.observe(&editor, |this, _, cx| {
@@ -563,6 +672,9 @@ impl WaveApp {
 
         let mut app = Self {
             editor,
+            waver: WaverState::new(window, cx),
+            active_document: Document::Assembly,
+            load_next_change: false,
             breakpoint_decorations,
             hovered_gutter_row: None,
             jump_arrows: Vec::new(),
@@ -772,7 +884,7 @@ impl WaveApp {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Open Wave2 Assembly".into()),
+            prompt: Some("Open Wave2 Assembly or Waver".into()),
         });
 
         cx.spawn(async move |this, cx| {
@@ -797,65 +909,93 @@ impl WaveApp {
             let Some(entity) = this.upgrade() else {
                 return;
             };
-            entity.update(cx, |this, cx| match result {
-                Ok((source, path)) => {
-                    let editor = this.editor.clone();
-                    if cx
-                        .with_window(this.workspace.area.entity_id(), |window, cx| {
-                            editor.update(cx, |state, cx| state.set_value(source, window, cx));
-                        })
-                        .is_some()
-                    {
-                        this.source_link = None;
-                        this.compile_generation = this.compile_generation.wrapping_add(1);
-                        this.pending_auto_program = None;
-                        this.breakpoint_decorations.clear(cx);
-                        this.current_file = Some(path);
-                        this.compile_and_load(cx);
-                    } else {
-                        this.set_status(
-                            "Could not load the file because the editor window is unavailable."
-                                .to_owned(),
-                        );
-                        cx.notify();
-                    }
-                }
-                Err(error) => {
+            match result {
+                Ok((source, path)) => update_in_window(&entity, cx, |this, window, cx| {
+                    this.load_document(path, source, window, cx);
+                }),
+                Err(error) => entity.update(cx, |this, cx| {
                     this.set_status(error);
                     cx.notify();
-                }
-            });
+                }),
+            }
         })
         .detach();
     }
 
+    fn load_document(
+        &mut self,
+        path: PathBuf,
+        source: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let document = Document::for_path(&path);
+        self.document_editor(document)
+            .clone()
+            .update(cx, |state, cx| state.set_value(source, window, cx));
+        *self.document_file(document) = Some(path);
+        self.active_document = document;
+        self.workspace.show(document.view(), window, cx);
+        match document {
+            Document::Assembly => {
+                self.source_link = None;
+                self.compile_generation = self.compile_generation.wrapping_add(1);
+                self.pending_auto_program = None;
+                self.breakpoint_decorations.clear(cx);
+                self.compile_and_load(cx);
+            }
+            Document::Waver => {
+                self.update_execution_line(cx);
+                self.check_waver(cx);
+            }
+        }
+    }
+
+    fn document_editor(&self, document: Document) -> &Entity<EditorState> {
+        match document {
+            Document::Assembly => &self.editor,
+            Document::Waver => &self.waver.editor,
+        }
+    }
+
+    fn document_file(&mut self, document: Document) -> &mut Option<PathBuf> {
+        match document {
+            Document::Assembly => &mut self.current_file,
+            Document::Waver => &mut self.waver.current_file,
+        }
+    }
+
+    fn set_active_document(&mut self, document: Document, cx: &mut Context<Self>) {
+        if self.active_document != document {
+            self.active_document = document;
+            cx.notify();
+        }
+    }
+
     fn save_file(&mut self, cx: &mut Context<Self>) {
-        let source = self.editor.read(cx).text().to_string();
-        if let Some(path) = self.current_file.clone() {
-            self.write_file(path, source, cx);
+        let document = self.active_document;
+        if let Some(path) = self.document_file(document).clone() {
+            let source = self.document_editor(document).read(cx).text().to_string();
+            self.write_file(document, path, source, cx);
         } else {
-            self.save_file_as_source(source, cx);
+            self.save_file_as(cx);
         }
     }
 
     fn save_file_as(&mut self, cx: &mut Context<Self>) {
-        let source = self.editor.read(cx).text().to_string();
-        self.save_file_as_source(source, cx);
-    }
-
-    fn save_file_as_source(&mut self, source: String, cx: &mut Context<Self>) {
-        let directory = self
-            .current_file
+        let document = self.active_document;
+        let source = self.document_editor(document).read(cx).text().to_string();
+        let current_file = self.document_file(document).clone();
+        let directory = current_file
             .as_deref()
             .and_then(Path::parent)
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
-        let suggested_name = self
-            .current_file
+        let suggested_name = current_file
             .as_deref()
             .and_then(Path::file_name)
             .and_then(|name| name.to_str())
-            .unwrap_or("program.w2s")
+            .unwrap_or(document.default_name())
             .to_owned();
         let receiver = cx.prompt_for_new_path(&directory, Some(&suggested_name));
 
@@ -886,13 +1026,19 @@ impl WaveApp {
             };
 
             if let Some(entity) = this.upgrade() {
-                entity.update(cx, |this, cx| this.write_file(path, source, cx));
+                entity.update(cx, |this, cx| this.write_file(document, path, source, cx));
             }
         })
         .detach();
     }
 
-    fn write_file(&mut self, path: PathBuf, source: String, cx: &mut Context<Self>) {
+    fn write_file(
+        &mut self,
+        document: Document,
+        path: PathBuf,
+        source: String,
+        cx: &mut Context<Self>,
+    ) {
         let display_path = path.display().to_string();
         cx.spawn(async move |this, cx| {
             let (path, result) = cx
@@ -906,7 +1052,7 @@ impl WaveApp {
             if let Some(entity) = this.upgrade() {
                 entity.update(cx, |this, cx| match result {
                     Ok(()) => {
-                        this.current_file = Some(path);
+                        *this.document_file(document) = Some(path);
                         this.set_status(format!("Saved {display_path}."));
                         cx.notify();
                     }
@@ -918,6 +1064,148 @@ impl WaveApp {
             }
         })
         .detach();
+    }
+
+    fn schedule_waver_check(&mut self, cx: &mut Context<Self>) {
+        self.waver.generation = self.waver.generation.wrapping_add(1);
+        let generation = self.waver.generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(AUTO_COMPILE_DEBOUNCE).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.waver.generation == generation {
+                    this.check_waver(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Shows the errors in the Waver source without generating anything.
+    fn check_waver(&mut self, cx: &mut Context<Self>) {
+        self.waver.generation = self.waver.generation.wrapping_add(1);
+        let generation = self.waver.generation;
+        let source = self.waver.editor.read(cx).text().to_string();
+        cx.spawn(async move |this, cx| {
+            let (source, errors) = cx
+                .background_executor()
+                .spawn(async move {
+                    let errors = waver::check(&source);
+                    (source, errors)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.waver.generation == generation {
+                    this.show_waver_errors(&source, &errors, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Replaces the assembly with the compiled Waver source, and loads it.
+    fn compile_waver(&mut self, cx: &mut Context<Self>) {
+        self.waver.generation = self.waver.generation.wrapping_add(1);
+        let generation = self.waver.generation;
+        let source = self.waver.editor.read(cx).text().to_string();
+        cx.spawn(async move |this, cx| {
+            let (source, result) = cx
+                .background_executor()
+                .spawn(async move {
+                    let result = waver::compile(source.clone());
+                    (source, result)
+                })
+                .await;
+            let Some(entity) = this.upgrade() else {
+                return;
+            };
+            update_in_window(&entity, cx, |this, window, cx| {
+                if this.waver.generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(output) => {
+                        this.show_waver_errors(&source, &[], cx);
+                        this.load_waver_output(output, window, cx);
+                    }
+                    Err(errors) => {
+                        this.show_waver_errors(&source, &errors, cx);
+                        let messages = errors
+                            .iter()
+                            .map(|error| {
+                                let line = line_at_offset(&source, error.span.start) + 1;
+                                format!("Waver line {line}: {}", error.message)
+                            })
+                            .collect::<Vec<_>>();
+                        this.set_status(messages.join("\n"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn load_waver_output(
+        &mut self,
+        output: waver::WaverOutput,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let assembly = output.assembly.clone();
+        let previous = self.waver.output.replace(output);
+        let current = self.editor.read(cx).text().to_string();
+        if previous.is_none_or(|previous| previous.assembly != current) {
+            // Save must not replace a file written by hand with generated code.
+            self.current_file = None;
+        }
+        self.breakpoint_decorations.clear(cx);
+        if current == assembly {
+            self.compile_and_load(cx);
+        } else {
+            // The editor reports the change once this update ends, which cancels any
+            // compilation started before then.
+            self.load_next_change = true;
+            self.editor
+                .update(cx, |state, cx| state.replace_all(assembly, window, cx));
+        }
+    }
+
+    fn show_waver_errors(&mut self, source: &str, errors: &[SourceError], cx: &mut Context<Self>) {
+        show_source_errors(
+            &self.waver.editor,
+            &self.waver.error_highlights,
+            source,
+            errors,
+            "Waver compiler",
+            cx,
+        );
+    }
+
+    /// Marks the Waver rows behind a row of the loaded assembly.
+    fn update_waver_execution_rows(
+        &mut self,
+        assembly: &str,
+        row: Option<usize>,
+        color: Hsla,
+        cx: &mut Context<Self>,
+    ) {
+        let rows = row.and_then(|row| {
+            let output = self.waver.output.as_ref()?;
+            let current = output.assembly == assembly
+                && *self.waver.editor.read(cx).text() == output.source.as_str();
+            current.then(|| output.source_rows(row)).flatten()
+        });
+        if self.waver.executing_rows == rows {
+            return;
+        }
+        match rows.clone() {
+            Some(rows) => self
+                .waver
+                .execution_line_decorations
+                .set_provider(Rc::new(ui::RowTints(vec![(rows, color)])), cx),
+            None => self.waver.execution_line_decorations.clear(cx),
+        }
+        self.waver.executing_rows = rows;
     }
 
     fn schedule_auto_compile(&mut self, cx: &mut Context<Self>) {
@@ -1046,19 +1334,15 @@ impl WaveApp {
         diagnostics: &[AssemblyDiagnostic],
         cx: &mut Context<Self>,
     ) {
-        let diagnostics_to_apply = compiler_diagnostics(source, diagnostics);
-        let error_color = Theme::global(cx).danger_foreground;
-        self.compiler_range_highlights.set(
-            compiler_range_highlights(source, diagnostics, error_color.alpha(0.18)),
+        let errors: Vec<_> = diagnostics.iter().map(SourceError::from).collect();
+        show_source_errors(
+            &self.editor,
+            &self.compiler_range_highlights,
+            source,
+            &errors,
+            "Wave2 assembler",
             cx,
         );
-        self.editor.update(cx, |state, cx| {
-            if let Some(diagnostic_set) = state.diagnostics_mut() {
-                diagnostic_set.clear();
-                diagnostic_set.extend(diagnostics_to_apply);
-                cx.notify();
-            }
-        });
     }
 
     fn update_jump_decorations(
@@ -1404,7 +1688,7 @@ impl WaveApp {
                     }
                 }
             });
-            self.workspace.show(ui::DockView::Code, window, cx);
+            self.workspace.show(ui::DockView::Assembly, window, cx);
             self.editor
                 .update(cx, |editor, cx| editor.focus(window, cx));
             self.set_status(format!("Source for address 0x{:04X}.", location.address));
@@ -1795,6 +2079,7 @@ impl WaveApp {
                 })
             });
 
+        self.update_waver_execution_rows(&source, row, highlight_color, cx);
         if let Some(row) = row {
             self.execution_line_decorations.set_provider(
                 Rc::new(ui::RowTints(vec![(row..row + 1, highlight_color)])),
@@ -1823,6 +2108,48 @@ impl WaveApp {
         }
         cx.notify();
     }
+}
+
+/// Updates the app along with its window, which a finished background task has no hold of.
+fn update_in_window(
+    entity: &Entity<WaveApp>,
+    cx: &mut AsyncApp,
+    update: impl FnOnce(&mut WaveApp, &mut Window, &mut Context<WaveApp>),
+) {
+    cx.update(|cx| {
+        let area = entity.read(cx).workspace.area.entity_id();
+        let updated = cx.with_window(area, |window, cx| {
+            entity.update(cx, |this, cx| update(this, window, cx));
+        });
+        if updated.is_none() {
+            entity.update(cx, |this, cx| {
+                this.set_status(
+                    "Could not load the program because the editor window is unavailable."
+                        .to_owned(),
+                );
+                cx.notify();
+            });
+        }
+    });
+}
+
+fn show_source_errors(
+    editor: &Entity<EditorState>,
+    highlights: &RangeDecorationCollection,
+    source: &str,
+    errors: &[SourceError],
+    compiler: &'static str,
+    cx: &mut App,
+) {
+    let color = Theme::global(cx).danger_foreground.alpha(0.18);
+    highlights.set(compiler_range_highlights(source, errors, color), cx);
+    editor.update(cx, |state, cx| {
+        if let Some(diagnostic_set) = state.diagnostics_mut() {
+            diagnostic_set.clear();
+            diagnostic_set.extend(compiler_diagnostics(source, errors, compiler));
+            cx.notify();
+        }
+    });
 }
 
 fn bank_section_tints(

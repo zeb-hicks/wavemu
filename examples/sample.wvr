@@ -1,0 +1,25 @@
+// Cycles the ship's color. Press Compile, or Ctrl+Enter, then Run.
+const SHIP_COLOR = 0x39c;
+
+entry {
+    let hue = 0;
+    loop {
+        hue += 1;
+        store(SHIP_COLOR, hue_to_rgb(hue));
+    }
+}
+
+// Full saturation hue wheel: six sectors of 32 steps, 192 steps per cycle.
+fn hue_to_rgb(hue) -> word {
+    let s = (hue + (0x20, 0xa0, 0x60)) % 0xc0;
+    let ramp = s * 0x8;
+    // Comparisons give a mask of all ones or zero, which avoids branching.
+    let rgb = (s < 0x40) & 0xff;
+    rgb |= (s < 0x60) & (0x2ff - ramp);
+    rgb |= (s > 0x9f) & (ramp - 0x500);
+    rgb &= 0xff;
+    // Pack the 8-bit channels into RGB565.
+    rgb >>= (3, 2, 3);
+    rgb <<= (11, 5, 0);
+    return rgb.x + rgb.y + rgb.z;
+}

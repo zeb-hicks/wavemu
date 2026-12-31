@@ -12,12 +12,13 @@ use gpui_kit::{
 };
 use gpui_kit_assets::IconName;
 
-use super::{debugger, gutter, memory, overlay};
-use crate::app::{WaveApp, theme::Palette};
+use super::{debugger, gutter, memory, overlay, waver};
+use crate::app::{Document, WaveApp, theme::Palette};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::app) enum View {
-    Code,
+    Assembly,
+    Waver,
     Memory,
     Overlay,
     Cpu,
@@ -27,8 +28,9 @@ pub(in crate::app) enum View {
 }
 
 impl View {
-    pub(in crate::app) const ALL: [Self; 7] = [
-        Self::Code,
+    pub(in crate::app) const ALL: [Self; 8] = [
+        Self::Assembly,
+        Self::Waver,
         Self::Memory,
         Self::Overlay,
         Self::Cpu,
@@ -43,7 +45,8 @@ impl View {
 
     pub(in crate::app) fn title(self) -> &'static str {
         match self {
-            Self::Code => "Code",
+            Self::Assembly => "Assembly",
+            Self::Waver => "Waver",
             Self::Memory => "Memory",
             Self::Overlay => "VM Stream Overlay",
             Self::Cpu => "CPU",
@@ -55,7 +58,9 @@ impl View {
 
     pub(in crate::app) fn name(self) -> &'static str {
         match self {
-            Self::Code => "wave.code",
+            // Saved layouts use the name this view had before there was a Waver view.
+            Self::Assembly => "wave.code",
+            Self::Waver => "wave.waver",
             Self::Memory => "wave.memory",
             Self::Overlay => "wave.overlay",
             Self::Cpu => "wave.cpu",
@@ -67,7 +72,7 @@ impl View {
 
     pub(super) fn minimum_size(self) -> gpui_kit::Size<gpui_kit::Pixels> {
         let (width, height) = match self {
-            Self::Code => (320., 180.),
+            Self::Assembly | Self::Waver => (320., 180.),
             Self::Memory => (236., 160.),
             Self::Overlay => (240., 160.),
             Self::Cpu => (280., 100.),
@@ -80,7 +85,7 @@ impl View {
 
     pub(super) fn maximum_size(self) -> gpui_kit::Size<gpui_kit::Pixels> {
         let (width, height) = match self {
-            Self::Code => (f32::INFINITY, f32::INFINITY),
+            Self::Assembly | Self::Waver => (f32::INFINITY, f32::INFINITY),
             Self::Memory => (236., f32::INFINITY),
             Self::Overlay => (f32::INFINITY, f32::INFINITY),
             Self::Cpu => (f32::INFINITY, f32::INFINITY),
@@ -161,7 +166,13 @@ impl Workspace {
         let layout = DockLayout::h_split()
             .child(
                 DockLayout::v_split()
-                    .child(tabs(&[View::Code, View::Memory, View::Overlay], cx), None)
+                    .child(
+                        tabs(
+                            &[View::Assembly, View::Waver, View::Memory, View::Overlay],
+                            cx,
+                        ),
+                        None,
+                    )
                     .child(tabs(&[View::Status], cx), Some(px(130.))),
                 None,
             )
@@ -230,7 +241,7 @@ impl Workspace {
 
     pub(in crate::app) fn source_views_visible(&self, cx: &App) -> bool {
         !self.area.read(cx).is_zoomed()
-            && self.is_selected(View::Code, cx)
+            && self.is_selected(View::Assembly, cx)
             && self.is_selected(View::Memory, cx)
     }
 
@@ -238,7 +249,7 @@ impl Workspace {
     pub(in crate::app) fn split_source_views(&self, window: &mut Window, cx: &mut App) {
         let layout = DockLayout::h_split()
             .child(
-                DockLayout::tabs().panel_view(self.handle(View::Code), cx),
+                DockLayout::tabs().panel_view(self.handle(View::Assembly), cx),
                 None,
             )
             .child(
@@ -404,7 +415,18 @@ impl BasePanel for WorkspacePanel {
     fn set_active(&mut self, active: bool, _: &mut Window, cx: &mut Context<Self>) {
         if !active {
             self.release_overlay(cx);
+            return;
         }
+        // Save would otherwise apply to an editor hidden behind this one.
+        let document = match self.view {
+            View::Assembly => Document::Assembly,
+            View::Waver => Document::Waver,
+            _ => return,
+        };
+        let app = self.app.clone();
+        cx.defer(move |cx| {
+            let _ = app.update(cx, |app, cx| app.set_active_document(document, cx));
+        });
     }
 
     fn on_removed(&mut self, _: &mut Window, cx: &mut Context<Self>) {
@@ -457,7 +479,8 @@ impl Render for WorkspacePanel {
         app.update(cx, |app, cx| {
             let palette = Palette::from_global(cx);
             match view {
-                View::Code => gutter::render(app, cx).into_any_element(),
+                View::Assembly => gutter::render(app, cx).into_any_element(),
+                View::Waver => waver::render(app, cx).into_any_element(),
                 View::Memory => memory::render(app, &palette, window, cx).into_any_element(),
                 View::Overlay => overlay::render(app, &palette, cx).into_any_element(),
                 View::Cpu => div()

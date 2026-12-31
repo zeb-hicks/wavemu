@@ -5,7 +5,27 @@ use gpui_kit::base::input::{
 };
 use waveasm::AssemblyDiagnostic;
 
-pub(super) fn compiler_diagnostics(source: &str, errors: &[AssemblyDiagnostic]) -> Vec<Diagnostic> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SourceError {
+    pub(super) span: Range<usize>,
+    pub(super) message: String,
+}
+
+impl From<&AssemblyDiagnostic> for SourceError {
+    fn from(error: &AssemblyDiagnostic) -> Self {
+        Self {
+            span: error.span.clone(),
+            message: error.message.clone(),
+        }
+    }
+}
+
+/// `compiler` names the origin of the errors.
+pub(super) fn compiler_diagnostics(
+    source: &str,
+    errors: &[SourceError],
+    compiler: &'static str,
+) -> Vec<Diagnostic> {
     let ranges = compiler_error_ranges(source, errors);
     errors
         .iter()
@@ -16,14 +36,14 @@ pub(super) fn compiler_diagnostics(source: &str, errors: &[AssemblyDiagnostic]) 
                 error.message.clone(),
             )
             .with_severity(DiagnosticSeverity::Error)
-            .with_source("Wave2 assembler")
+            .with_source(compiler)
         })
         .collect()
 }
 
 pub(super) fn compiler_range_highlights(
     source: &str,
-    errors: &[AssemblyDiagnostic],
+    errors: &[SourceError],
     color: gpui_kit::Hsla,
 ) -> Vec<RangeDecoration> {
     compiler_error_ranges(source, errors)
@@ -36,7 +56,7 @@ pub(super) fn compiler_range_highlights(
         .collect()
 }
 
-fn compiler_error_ranges(source: &str, errors: &[AssemblyDiagnostic]) -> Vec<Range<usize>> {
+fn compiler_error_ranges(source: &str, errors: &[SourceError]) -> Vec<Range<usize>> {
     errors
         .iter()
         .map(|error| non_empty_error_span(source, error.span.clone()))
@@ -62,7 +82,7 @@ fn non_empty_error_span(source: &str, span: Range<usize>) -> Range<usize> {
     }
 }
 
-fn editor_position(source: &str, offset: usize) -> Position {
+pub(super) fn editor_position(source: &str, offset: usize) -> Position {
     let prefix = &source[..offset];
     let line = prefix.bytes().filter(|&byte| byte == b'\n').count();
     let line_start = prefix.rfind('\n').map_or(0, |newline| newline + 1);

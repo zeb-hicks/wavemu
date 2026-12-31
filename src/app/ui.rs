@@ -6,6 +6,7 @@ mod gutter;
 mod memory;
 mod overlay;
 mod source_link;
+mod waver;
 
 use super::WaveApp;
 use super::theme::Palette;
@@ -67,11 +68,12 @@ fn toolbar(
         .flex()
         .items_center()
         .justify_between()
-        .child(file_controls(cx, palette))
+        .child(file_controls(app, cx, palette))
         .child(execution_controls(app, window, cx, palette))
 }
 
-fn file_controls(cx: &mut Context<WaveApp>, palette: &Palette) -> Div {
+fn file_controls(app: &WaveApp, cx: &mut Context<WaveApp>, palette: &Palette) -> Div {
+    let document = app.active_document.view().title();
     div()
         .flex()
         .items_center()
@@ -84,11 +86,13 @@ fn file_controls(cx: &mut Context<WaveApp>, palette: &Palette) -> Div {
         .child(
             Button::new("save")
                 .label("Save")
+                .tooltip(format!("Save the {document} view"))
                 .on_click(cx.listener(|this, _, _, cx| this.save_file(cx))),
         )
         .child(
             Button::new("save-as")
                 .label("Save As")
+                .tooltip(format!("Save the {document} view to a new file"))
                 .on_click(cx.listener(|this, _, _, cx| this.save_file_as(cx))),
         )
         .child(div().w(px(1.)).h(px(24.)).bg(palette.border))
