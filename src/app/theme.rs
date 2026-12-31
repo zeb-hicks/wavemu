@@ -1,5 +1,5 @@
 use gpui_kit::component::{Theme, ThemeMode, ThemeRegistry};
-use gpui_kit::{App, Hsla, Pixels, px, rgb};
+use gpui_kit::{App, Hsla, Pixels, SharedString, px, rgb};
 
 const SYNTAX_THEME_NAME: &str = "Wave2 Syntax";
 const SYNTAX_THEME_CONFIG: &str = r##"
@@ -24,8 +24,9 @@ const SYNTAX_THEME_CONFIG: &str = r##"
 }
 "##;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct Palette {
+    pub(super) mono_font: SharedString,
     pub(super) background: Hsla,
     pub(super) surface: Hsla,
     pub(super) foreground: Hsla,
@@ -73,6 +74,7 @@ impl Palette {
     pub(super) fn from_global(cx: &App) -> Self {
         let theme = Theme::global(cx);
         Self {
+            mono_font: theme.mono_font_family.clone(),
             background: theme.background,
             surface: theme.group_box,
             foreground: theme.foreground,

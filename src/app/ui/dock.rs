@@ -67,12 +67,25 @@ impl View {
     fn minimum_size(self) -> gpui_kit::Size<gpui_kit::Pixels> {
         let (width, height) = match self {
             Self::Code => (320., 180.),
-            Self::Memory => (260., 160.),
+            Self::Memory => (236., 160.),
             Self::Overlay => (240., 160.),
             Self::Cpu => (280., 100.),
             Self::Registers => (400., 220.),
             Self::Ship => (400., 330.),
             Self::Status => (200., 100.),
+        };
+        size(px(width), px(height))
+    }
+
+    fn maximum_size(self) -> gpui_kit::Size<gpui_kit::Pixels> {
+        let (width, height) = match self {
+            Self::Code => (f32::INFINITY, f32::INFINITY),
+            Self::Memory => (236., f32::INFINITY),
+            Self::Overlay => (f32::INFINITY, f32::INFINITY),
+            Self::Cpu => (f32::INFINITY, f32::INFINITY),
+            Self::Registers => (f32::INFINITY, f32::INFINITY),
+            Self::Ship => (f32::INFINITY, f32::INFINITY),
+            Self::Status => (f32::INFINITY, f32::INFINITY),
         };
         size(px(width), px(height))
     }
@@ -100,6 +113,7 @@ impl Workspace {
         area.update(cx, |area, cx| {
             for view in View::ALL {
                 area.set_panel_minimum(view.name(), view.minimum_size(), cx);
+                area.set_panel_maximum(view.name(), view.maximum_size(), cx);
             }
         });
         if cx.try_global::<WorkspaceRegistry>().is_none() {
@@ -410,7 +424,7 @@ impl Panel for WorkspacePanel {
 }
 
 impl Render for WorkspacePanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(app) = self.app.upgrade() else {
             return div().into_any_element();
         };
@@ -427,7 +441,7 @@ impl Render for WorkspacePanel {
                     .h(relative(1.))
                     .bordered(false)
                     .into_any_element(),
-                View::Memory => memory::render(app, &palette, cx).into_any_element(),
+                View::Memory => memory::render(app, &palette, window, cx).into_any_element(),
                 View::Overlay => overlay::render(app, &palette, cx).into_any_element(),
                 View::Cpu => div()
                     .size_full()

@@ -8,7 +8,7 @@ const MIN_WINDOW_HEIGHT: f32 = 800.;
 
 fn main() {
     gpui_kit::application()
-        .with_assets(gpui_kit_assets::Assets)
+        .with_assets(gpui_kit_assets::AllAssets)
         .run(|cx: &mut App| {
             gpui_kit::init(cx);
             app::install_theme(cx);

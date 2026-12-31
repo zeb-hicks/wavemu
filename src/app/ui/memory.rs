@@ -1,11 +1,14 @@
 use std::ops::Range;
 
-use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::Icon;
+use gpui_kit::component::Theme;
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::{
-    App, Bounds, Context, Hsla, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels,
-    Point, ScrollEvent, SharedString, TextAlign, TextRun, Window, canvas, div, fill, point,
-    prelude::*, px, size,
+    App, Bounds, ContentMask, Context, Hsla, IntoElement, MouseButton, MouseDownEvent,
+    MouseMoveEvent, Pixels, Point, ScrollEvent, ShapedLine, SharedString, TextAlign, TextRun,
+    Window, canvas, div, fill, point, prelude::*, px, size,
 };
+use gpui_kit_assets::IconName;
 use meivm2::{MEM_BLOCK_END, MEM_BLOCK_START};
 
 use crate::app::{
@@ -161,6 +164,7 @@ fn hovered_word(app: &WaveApp, rows: &[Row], position: Point<Pixels>) -> Option<
 pub(super) fn render(
     app: &mut WaveApp,
     palette: &Palette,
+    window: &mut Window,
     cx: &mut Context<WaveApp>,
 ) -> impl IntoElement {
     let active = app.core.active_bank().unwrap_or(0);
@@ -243,13 +247,18 @@ pub(super) fn render(
         };
         Some((address, left, top, width, text))
     });
-    let palette = *palette;
+    let palette = palette.clone();
+    let paint_palette = palette.clone();
+    let alt_view = app.alt_view;
     let entity = cx.entity();
     let paint_rows = rows.clone();
     let paint_snapshot = snapshot.clone();
     let hover_rows = rows.clone();
     let click_rows = rows.clone();
     let content_height = px(rows.len() as f32 * ROW_HEIGHT);
+    let show_scrollbar = !window.is_inspector_picking(cx);
+    let empty_scroll = scroll.clone();
+    let scrollbar_thumb = Theme::global(cx).tokens.scrollbar_thumb;
 
     let headers = rows
         .iter()
@@ -266,7 +275,9 @@ pub(super) fn render(
     let viewport = div()
         .id("memory-scroll")
         .debug_selector(|| "memory-scroll-viewport".into())
-        .size_full()
+        .flex_1()
+        .min_w_0()
+        .h_full()
         .overflow_y_scroll()
         .track_scroll(&scroll)
         .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
@@ -406,7 +417,7 @@ pub(super) fn render(
                         },
                         move |bounds, (rows, ellipses), window, cx| {
                             for row in rows {
-                                paint_row(bounds, &row, &palette, window, cx);
+                                paint_row(bounds, &row, alt_view, &paint_palette, window, cx);
                             }
                             for index in ellipses {
                                 paint_text(
@@ -415,7 +426,8 @@ pub(super) fn render(
                                         bounds.left() + px(4.),
                                         bounds.top() + px(index as f32 * ROW_HEIGHT),
                                     ),
-                                    palette.muted_foreground,
+                                    paint_palette.muted_foreground,
+                                    &paint_palette.mono_font,
                                     window,
                                     cx,
                                 );
@@ -431,9 +443,43 @@ pub(super) fn render(
     div()
         .relative()
         .size_full()
+        .flex()
         .overflow_hidden()
         .child(viewport)
-        .vertical_scrollbar(&scroll)
+        .child(
+            div()
+                .debug_selector(|| "memory-scrollbar-track".into())
+                .relative()
+                .w(Scrollbar::width())
+                .h_full()
+                .flex_shrink_0()
+                .when(show_scrollbar, |track| {
+                    track
+                        .child(
+                            Scrollbar::vertical(&scroll)
+                                .id("memory-scrollbar")
+                                .mode(ScrollbarMode::Always)
+                                .viewport_from_layout(),
+                        )
+                        .child(
+                            canvas(
+                                move |bounds, _, _| {
+                                    empty_scrollbar_thumb(bounds, empty_scroll.max_offset().y)
+                                },
+                                move |_, thumb, window, _| {
+                                    if let Some(bounds) = thumb {
+                                        window.paint_quad(
+                                            fill(bounds, scrollbar_thumb)
+                                                .corner_radii(palette.radius),
+                                        );
+                                    }
+                                },
+                            )
+                            .absolute()
+                            .size_full(),
+                        )
+                }),
+        )
         .when_some(tooltip, |content, (address, left, top, width, text)| {
             content.child(
                 div()
@@ -452,6 +498,18 @@ pub(super) fn render(
                     .child(text),
             )
         })
+}
+
+fn empty_scrollbar_thumb(bounds: Bounds<Pixels>, max_offset: Pixels) -> Option<Bounds<Pixels>> {
+    let inset = px(4.);
+    let width = px(6.).min((bounds.size.width - inset).max(px(0.)));
+    let height = (bounds.size.height - 2. * inset).max(px(0.));
+    (max_offset <= px(0.) && width > px(0.) && height > px(0.)).then(|| {
+        Bounds::new(
+            point(bounds.right() - inset - width, bounds.top() + inset),
+            size(width, height),
+        )
+    })
 }
 
 fn update_running_rows(
@@ -553,19 +611,21 @@ fn header(
             .memory_snapshot
             .as_ref()
             .map_or(0, |snapshot| snapshot.active_bank);
-        let bank = app.memory_view.bank(active);
-        let label = if (MEM_BLOCK_START..MEM_BLOCK_END).contains(&usize::from(bank)) {
-            format!(
-                "Bank {}{}",
-                bank - MEM_BLOCK_START as u16,
-                if app.memory_view.bank_override.is_none() {
-                    " active"
-                } else {
-                    " viewed"
-                }
-            )
+        let label = bank_label(&app.memory_view, active);
+        let follow_color = if app.memory_view.bank_override.is_none() {
+            Hsla {
+                h: 0.35,
+                s: 0.8,
+                l: 0.8,
+                a: 1.0,
+            }
         } else {
-            format!("Bank {bank:04X} unmapped")
+            Hsla {
+                h: 0.0,
+                s: 0.0,
+                l: 0.5,
+                a: 1.0,
+            }
         };
         row = row
             .child(
@@ -589,7 +649,7 @@ fn header(
                         cx.notify();
                     })),
             )
-            .child(div().child(label))
+            .child(div().child(label).font_family(palette.mono_font.clone()))
             .child(
                 div()
                     .id("bank-next")
@@ -617,8 +677,8 @@ fn header(
                     .debug_selector(|| "memory-bank-follow".into())
                     .cursor_pointer()
                     .px_1()
-                    .text_color(palette.accent_foreground)
-                    .child("Follow Active")
+                    .text_color(follow_color)
+                    .child(Icon::new(IconName::Crosshair))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.memory_view.bank_override = None;
                         cx.notify();
@@ -628,21 +688,77 @@ fn header(
     row
 }
 
-fn paint_text(text: String, origin: Point<Pixels>, color: Hsla, window: &mut Window, cx: &mut App) {
-    let text: SharedString = text.into();
+fn bank_label(view: &memory::MemoryView, active: u16) -> String {
+    let bank = view.bank(active);
+    if (MEM_BLOCK_START..MEM_BLOCK_END).contains(&usize::from(bank)) {
+        format!("{:02X}", bank - MEM_BLOCK_START as u16)
+    } else {
+        format!("??")
+    }
+}
+
+fn memory_text_run(
+    text: &str,
+    color: Hsla,
+    font_family: &SharedString,
+    window: &Window,
+) -> TextRun {
     let mut font = window.text_style().font();
-    font.family = "monospace".into();
-    let run = TextRun {
+    font.family = font_family.clone();
+    TextRun {
         len: text.len(),
         font,
         color,
         background_color: None,
         underline: None,
         strikethrough: None,
-    };
+    }
+}
+
+fn paint_text(
+    text: String,
+    origin: Point<Pixels>,
+    color: Hsla,
+    font_family: &SharedString,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let text: SharedString = text.into();
+    let run = memory_text_run(&text, color, font_family, window);
     let line = window.text_system().shape_line(text, px(11.), &[run], None);
     if let Err(error) = line.paint(origin, px(ROW_HEIGHT), TextAlign::Left, None, window, cx) {
         eprintln!("Could not paint memory text: {error}");
+    }
+}
+
+fn centered_value_origin(bounds: Bounds<Pixels>, text_width: Pixels) -> Point<Pixels> {
+    point(
+        bounds.left() + (bounds.size.width - text_width) / 2.,
+        bounds.top(),
+    )
+}
+
+fn paint_value(
+    text: String,
+    bounds: Bounds<Pixels>,
+    color: Hsla,
+    font_family: &SharedString,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let text: SharedString = text.into();
+    let run = memory_text_run(&text, color, font_family, window);
+    let line = window.text_system().shape_line(text, px(11.), &[run], None);
+    let origin = centered_value_origin(bounds, line.width());
+    if let Err(error) = line.paint(
+        origin,
+        bounds.size.height,
+        TextAlign::Left,
+        None,
+        window,
+        cx,
+    ) {
+        eprintln!("Could not paint memory value: {error}");
     }
 }
 
@@ -658,9 +774,97 @@ fn underline_color(selected: bool, link: Option<MemoryLink>, palette: &Palette) 
     }
 }
 
+fn register_labels(row: &PaintedRow) -> Vec<(Range<usize>, &str)> {
+    let mut labels = Vec::new();
+    for &(start, end) in row.grouping.ranges() {
+        let mut column = start;
+        while column < end {
+            let index = start + end - 1 - column;
+            let Some(info) = &row.words[index].info else {
+                column += 1;
+                continue;
+            };
+            let first = column;
+            column += 1;
+            while column < end {
+                let index = start + end - 1 - column;
+                if row.words[index].info.as_ref().map(|info| &info.name) != Some(&info.name) {
+                    break;
+                }
+                column += 1;
+            }
+            labels.push((first..column, info.name.as_str()));
+        }
+    }
+    labels
+}
+
+fn displayed_value(
+    word: &PaintedWord,
+    alt_view: bool,
+    palette: &Palette,
+) -> Option<(String, Hsla)> {
+    if alt_view && word.info.is_some() {
+        return None;
+    }
+    let (text, color) = word_presentation(word.value, palette);
+    Some((
+        text,
+        if alt_view {
+            color.alpha(color.a * 0.3)
+        } else {
+            color
+        },
+    ))
+}
+
+fn shape_register_label(
+    text: &str,
+    available: Pixels,
+    color: Hsla,
+    font_family: &SharedString,
+    window: &mut Window,
+) -> ShapedLine {
+    let text: SharedString = text.to_owned().into();
+    let run = memory_text_run(&text, color, font_family, window);
+    let mut line =
+        window
+            .text_system()
+            .shape_line(text.clone(), px(11.), std::slice::from_ref(&run), None);
+    if line.width() > available {
+        let scale = 0.95 * f32::from(available) / f32::from(line.width());
+        line = window
+            .text_system()
+            .shape_line(text, px(11. * scale), &[run], None);
+    }
+    line
+}
+
+fn paint_register_label(
+    text: &str,
+    bounds: Bounds<Pixels>,
+    color: Hsla,
+    font_family: &SharedString,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let available = (bounds.size.width - px(4.)).max(px(0.));
+    let line = shape_register_label(text, available, color, font_family, window);
+    let origin = point(
+        bounds.left() + (bounds.size.width - line.width()).max(px(0.)) / 2.,
+        bounds.top(),
+    );
+    window.with_content_mask(Some(ContentMask { bounds }), |window| {
+        if let Err(error) = line.paint(origin, px(ROW_HEIGHT), TextAlign::Left, None, window, cx) {
+            eprintln!("Could not paint memory register label: {error}");
+        }
+    });
+}
+
 fn paint_row(
     bounds: Bounds<Pixels>,
     row: &PaintedRow,
+    alt_view: bool,
     palette: &Palette,
     window: &mut Window,
     cx: &mut App,
@@ -675,6 +879,7 @@ fn paint_row(
         format!("{:04X}", row.address),
         origin + point(px(4.), px(0.)),
         palette.foreground,
+        &palette.mono_font,
         window,
         cx,
     );
@@ -691,8 +896,16 @@ fn paint_row(
             let index = start + end - 1 - column;
             let word = &row.words[index];
             let word_left = bounds.left() + px(ADDRESS_WIDTH + column as f32 * WORD_WIDTH);
-            let (text, color) = word_presentation(word.value, palette);
-            paint_text(text, point(word_left + px(3.), y), color, window, cx);
+            if let Some((text, color)) = displayed_value(word, alt_view, palette) {
+                paint_value(
+                    text,
+                    Bounds::new(point(word_left, y), size(px(WORD_WIDTH), cell.size.height)),
+                    color,
+                    &palette.mono_font,
+                    window,
+                    cx,
+                );
+            }
             if let Some(color) = underline_color(word.selected, word.link, palette) {
                 window.paint_quad(fill(
                     Bounds::new(
@@ -702,18 +915,28 @@ fn paint_row(
                     color,
                 ));
             }
-            if let Some(info) = &word.info {
-                paint_text(
-                    info.name.clone(),
-                    point(
-                        bounds.left() + px(ROW_WIDTH + 8. + index as f32 * WORD_WIDTH),
-                        y,
-                    ),
-                    palette.muted_foreground,
-                    window,
-                    cx,
-                );
-            }
+        }
+    }
+    if alt_view {
+        for (columns, name) in register_labels(row) {
+            let label_bounds = Bounds::new(
+                point(
+                    bounds.left() + px(ADDRESS_WIDTH + columns.start as f32 * WORD_WIDTH),
+                    y,
+                ),
+                size(
+                    px(columns.len() as f32 * WORD_WIDTH),
+                    px(ROW_HEIGHT - WORD_ROW_GAP),
+                ),
+            );
+            paint_register_label(
+                name,
+                label_bounds,
+                palette.foreground,
+                &palette.mono_font,
+                window,
+                cx,
+            );
         }
     }
 }
@@ -721,6 +944,162 @@ fn paint_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_scrollbar_fills_track_only_without_overflow() {
+        let viewport = Bounds::new(point(px(10.), px(20.)), size(px(200.), px(100.)));
+        assert_eq!(
+            empty_scrollbar_thumb(viewport, px(0.)),
+            Some(Bounds::new(point(px(200.), px(24.)), size(px(6.), px(92.))))
+        );
+        assert_eq!(empty_scrollbar_thumb(viewport, px(1.)), None);
+        assert_eq!(
+            empty_scrollbar_thumb(
+                Bounds::new(point(px(0.), px(0.)), size(px(3.), px(100.))),
+                px(0.)
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn bank_header_distinguishes_default_active_and_override() {
+        let mut view = memory::MemoryView::default();
+        assert_eq!(bank_label(&view, 0), "Bank 0 default");
+        assert_eq!(bank_label(&view, MEM_BLOCK_START as u16), "Bank 0 active");
+        assert_eq!(bank_label(&view, 0x12), "Bank 2 active");
+        view.bank_override = Some(0x11);
+        assert_eq!(bank_label(&view, 0), "Bank 1 viewed");
+        view.bank_override = Some(0);
+        assert_eq!(bank_label(&view, 0x12), "Bank 0000 unmapped");
+    }
+
+    #[gpui_kit::test]
+    fn memory_values_are_centered_in_each_word(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::app::install_theme(cx);
+        });
+        let (_, cx) = cx.add_window_view(WaveApp::new);
+        cx.update(|window, cx| {
+            let palette = Palette::from_global(cx);
+            for value in [Some(0x0000), Some(0xffff), None] {
+                let (text, color) = word_presentation(value, &palette);
+                let run = memory_text_run(&text, color, &palette.mono_font, window);
+                let line = window
+                    .text_system()
+                    .shape_line(text.into(), px(11.), &[run], None);
+                for column in 0..4 {
+                    let bounds = Bounds::new(
+                        point(px(ADDRESS_WIDTH + column as f32 * WORD_WIDTH), px(24.)),
+                        size(px(WORD_WIDTH), px(ROW_HEIGHT - WORD_ROW_GAP)),
+                    );
+                    let origin = centered_value_origin(bounds, line.width());
+                    let left_gap = origin.x - bounds.left();
+                    let right_gap = bounds.right() - (origin.x + line.width());
+                    assert!((f32::from(left_gap - right_gap)).abs() < 0.001);
+                    assert_eq!(origin.y, bounds.top());
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn register_labels_follow_display_groups_and_skip_unnamed_words() {
+        let word = |name: Option<&str>| PaintedWord {
+            value: Some(0x1234),
+            selected: false,
+            link: None,
+            info: name.map(|name| memory::WordInfo {
+                name: name.to_owned(),
+                description: "",
+            }),
+        };
+        let row = PaintedRow {
+            index: 0,
+            address: 0x304,
+            grouping: VectorGrouping::TripleLast,
+            words: [
+                word(Some("CCRL")),
+                word(Some("CUID")),
+                word(Some("CUID")),
+                word(Some("CUID")),
+            ],
+        };
+        assert_eq!(register_labels(&row), vec![(0..1, "CCRL"), (1..4, "CUID")]);
+
+        let row = PaintedRow {
+            words: [
+                word(Some("X")),
+                word(Some("Y")),
+                word(None),
+                word(Some("Z")),
+            ],
+            ..row
+        };
+        assert_eq!(
+            register_labels(&row),
+            vec![(0..1, "X"), (1..2, "Z"), (3..4, "Y")]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn alt_view_dims_unnamed_values_and_replaces_named_values(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::app::install_theme(cx);
+            let mut palette = Palette::from_global(cx);
+            palette.foreground = palette.foreground.alpha(0.8);
+            for value in [Some(0x1234), None] {
+                let mut word = PaintedWord {
+                    value,
+                    selected: false,
+                    link: None,
+                    info: None,
+                };
+                let (text, color) = word_presentation(value, &palette);
+                assert_eq!(
+                    displayed_value(&word, false, &palette),
+                    Some((text.clone(), color))
+                );
+                assert_eq!(
+                    displayed_value(&word, true, &palette),
+                    Some((text.clone(), color.alpha(color.a * 0.3)))
+                );
+                word.info = Some(memory::WordInfo {
+                    name: "CCRL".to_owned(),
+                    description: "",
+                });
+                assert_eq!(displayed_value(&word, false, &palette), Some((text, color)));
+                assert!(displayed_value(&word, true, &palette).is_none());
+            }
+        });
+    }
+
+    #[gpui_kit::test]
+    fn register_labels_fit_within_their_cells(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::app::install_theme(cx);
+        });
+        let (_, cx) = cx.add_window_view(WaveApp::new);
+        cx.update(|window, cx| {
+            let palette = Palette::from_global(cx);
+            let width = px(WORD_WIDTH - 4.);
+            for name in ["C0.X", "CS7.X", "CS31.X", "CUID"] {
+                let line = shape_register_label(
+                    name,
+                    width,
+                    palette.foreground,
+                    &palette.mono_font,
+                    window,
+                );
+                assert!(line.width() <= width, "{name} does not fit");
+            }
+            let run = memory_text_run("1234", palette.foreground, &palette.mono_font, window);
+            assert_eq!(run.font.family, palette.mono_font);
+        });
+    }
 
     #[gpui_kit::test]
     fn followed_words_override_both_mapped_underline_opacities(cx: &mut gpui_kit::TestAppContext) {

@@ -17,7 +17,7 @@ use gpui_kit::base::input::{
 use gpui_kit::component::Theme;
 use gpui_kit::component::input::{EditorState, InputState};
 use gpui_kit::{
-    App, Context, Entity, Hsla, PathPromptOptions, Subscription, Window, prelude::*, px,
+    App, Context, Entity, Hsla, PathPromptOptions, Subscription, Task, Window, prelude::*, px,
 };
 use meivm2::{
     MEM_BLOCK_END, MEM_BLOCK_START, MEM_BLOCK_WORDS, MEM_PRIV_NVT_END, MemoryBlock, SimulationVM,
@@ -369,6 +369,9 @@ pub(crate) struct WaveApp {
     _editor_change_subscription: Subscription,
     _editor_navigation_subscription: Subscription,
     _editor_cursor_subscription: Subscription,
+    _window_activation_subscription: Subscription,
+    modifier_watch: Option<Task<()>>,
+    alt_view: bool,
     tick_rate_input: Entity<InputState>,
     tick_rate: u32,
     program: Option<AssembledProgram>,
@@ -533,6 +536,18 @@ impl WaveApp {
         let editor_cursor_subscription = cx.observe(&editor, |this, _, cx| {
             this.sync_active_line(cx);
         });
+        let window_activation_subscription =
+            cx.observe_window_activation(window, |this, window, cx| {
+                this.set_alt_view(
+                    window.is_window_active() && Self::alt_view_modifiers(window.modifiers()),
+                    cx,
+                );
+                if window.is_window_active() {
+                    this.watch_modifiers(window, cx);
+                } else {
+                    this.modifier_watch = None;
+                }
+            });
         let tick_rate_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(DEFAULT_TICK_RATE.to_string())
@@ -612,6 +627,9 @@ impl WaveApp {
             _editor_change_subscription: editor_change_subscription,
             _editor_navigation_subscription: editor_navigation_subscription,
             _editor_cursor_subscription: editor_cursor_subscription,
+            _window_activation_subscription: window_activation_subscription,
+            modifier_watch: None,
+            alt_view: window.is_window_active() && Self::alt_view_modifiers(window.modifiers()),
             tick_rate_input,
             tick_rate: DEFAULT_TICK_RATE,
             program: None,
@@ -661,11 +679,52 @@ impl WaveApp {
         app.core.populate_preview_users();
         app.update_bank_section_tints(cx);
         app.compile_and_load(cx);
+        if window.is_window_active() {
+            app.watch_modifiers(window, cx);
+        }
         let weak = cx.weak_entity();
         cx.defer(move |cx| {
             let _ = weak.update(cx, |app, _| app.layout_ready = true);
         });
         app
+    }
+
+    fn alt_view_modifiers(modifiers: gpui_kit::Modifiers) -> bool {
+        modifiers.alt && modifiers.number_of_modifiers() == 1
+    }
+
+    fn set_alt_view(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.alt_view != active {
+            self.alt_view = active;
+            cx.notify();
+        }
+    }
+
+    fn watch_modifiers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modifier_watch.is_some() {
+            return;
+        }
+        // GPUI routes modifier events through the focused tree; poll as a fallback
+        // when focus is absent or belongs to a window-level overlay.
+        self.modifier_watch = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(50))
+                    .await;
+                if this
+                    .update_in(cx, |this, window, cx| {
+                        this.set_alt_view(
+                            window.is_window_active()
+                                && Self::alt_view_modifiers(window.modifiers()),
+                            cx,
+                        );
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
     }
 
     fn compile_and_load(&mut self, cx: &mut Context<Self>) {

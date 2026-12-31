@@ -192,7 +192,7 @@ fn register_frame(palette: &Palette) -> Div {
     div()
         .flex()
         .items_center()
-        .font_family("monospace")
+        .font_family(palette.mono_font.clone())
         .text_size(px(11.))
         .bg(palette.surface)
         .border_1()
@@ -214,10 +214,11 @@ pub(in crate::app::ui) fn register_name(name: &str, width: gpui_kit::Pixels) -> 
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::{Hsla, TestAppContext, div, rgb};
+    use gpui_kit::{Hsla, Styled, TestAppContext, div, rgb};
 
     use super::{
-        VectorGrouping, cell_words, rgb565_color, vector_register_with, word_presentation,
+        VectorGrouping, cell_words, register_frame, rgb565_color, vector_register_with,
+        word_presentation,
     };
     use crate::app::{install_theme, theme::Palette};
 
@@ -239,7 +240,14 @@ mod tests {
         cx.update(|cx| {
             gpui_kit::init(cx);
             install_theme(cx);
+            gpui_kit::component::Theme::update(cx, |theme| {
+                theme.mono_font_family = "Test Mono".into();
+            });
             let palette = Palette::from_global(cx);
+            assert_eq!(
+                register_frame(&palette).style().text.font_family.as_ref(),
+                Some(&gpui_kit::SharedString::from("Test Mono"))
+            );
             let mut ranges = Vec::new();
             let _row = vector_register_with(
                 None::<gpui_kit::Div>,

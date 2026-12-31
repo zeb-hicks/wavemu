@@ -3,6 +3,101 @@ use gpui_kit::base::input::Position;
 use waveasm::assemble;
 
 #[gpui_kit::test]
+fn alt_view_tracks_modifiers_across_focus_changes(cx: &mut gpui_kit::TestAppContext) {
+    use gpui_kit::Modifiers;
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        install_theme(cx);
+    });
+    let (app, cx) = cx.add_window_view(WaveApp::new);
+    cx.update(|window, cx| {
+        window.activate_window();
+        window.draw(cx).clear(cx);
+        window.blur(cx);
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_modifiers_change(Modifiers::alt());
+    cx.executor().advance_clock(Duration::from_millis(50));
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| assert!(app.alt_view));
+    cx.simulate_modifiers_change(Modifiers::alt() | Modifiers::shift());
+    cx.executor().advance_clock(Duration::from_millis(50));
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| assert!(!app.alt_view));
+    cx.simulate_modifiers_change(Modifiers::alt());
+    cx.executor().advance_clock(Duration::from_millis(50));
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| assert!(app.alt_view));
+    cx.simulate_modifiers_change(Modifiers::none());
+    cx.executor().advance_clock(Duration::from_millis(50));
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| assert!(!app.alt_view));
+
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.editor.update(cx, |editor, cx| editor.focus(window, cx));
+        });
+        window.draw(cx).clear(cx);
+    });
+    cx.simulate_modifiers_change(Modifiers::alt());
+    app.read_with(cx, |app, _| assert!(app.alt_view));
+    cx.simulate_modifiers_change(Modifiers::alt() | Modifiers::control());
+    app.read_with(cx, |app, _| assert!(!app.alt_view));
+    cx.simulate_modifiers_change(Modifiers::alt());
+    app.read_with(cx, |app, _| assert!(app.alt_view));
+    cx.simulate_modifiers_change(Modifiers::none());
+    app.read_with(cx, |app, _| assert!(!app.alt_view));
+}
+
+#[gpui_kit::test]
+fn alt_view_clears_when_window_deactivates(cx: &mut gpui_kit::TestAppContext) {
+    use gpui_kit::{Modifiers, WindowOptions, div};
+
+    struct OtherWindow;
+    impl gpui_kit::Render for OtherWindow {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui_kit::IntoElement {
+            div()
+        }
+    }
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        install_theme(cx);
+    });
+    let (app, cx) = cx.add_window_view(WaveApp::new);
+    cx.update(|window, cx| {
+        window.activate_window();
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_modifiers_change(Modifiers::alt());
+    cx.executor().advance_clock(Duration::from_millis(50));
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| assert!(app.alt_view));
+    cx.update(|_, cx| {
+        let other = cx
+            .open_window(WindowOptions::default(), |_, cx| cx.new(|_| OtherWindow))
+            .unwrap();
+        other
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+    });
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| {
+        assert!(!app.alt_view);
+        assert!(app.modifier_watch.is_none());
+    });
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| {
+        assert!(!app.alt_view);
+        assert!(app.modifier_watch.is_some());
+    });
+}
+
+#[gpui_kit::test]
 fn background_compilation_applies_only_the_latest_source(cx: &mut gpui_kit::TestAppContext) {
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -1205,6 +1300,50 @@ fn running_memory_rows_reject_old_bank_jobs_and_halt_exactly(cx: &mut gpui_kit::
 }
 
 #[gpui_kit::test]
+fn memory_scrollbar_stays_interactive_when_idle(cx: &mut gpui_kit::TestAppContext) {
+    use gpui_kit::component::Theme;
+    use gpui_kit::component::scroll::ScrollbarMode;
+    use gpui_kit::{Modifiers, MouseButton};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        install_theme(cx);
+        Theme::set_scrollbar_mode(ScrollbarMode::Scrolling, cx);
+    });
+    let (app, cx) = cx.add_window_view(WaveApp::new);
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.memory_view.expanded.fill(true);
+            let user = app.core.vm.find_user_mut(USER_ID).unwrap();
+            user.proc.bank1_select = MEM_BLOCK_START as u16;
+            for address in (0x100..0x300).step_by(4) {
+                user.write_priv(0, address, 1);
+            }
+            app.workspace.show(ui::DockView::Memory, window, cx);
+        });
+        window.draw(cx).clear(cx);
+    });
+    let scroll = app.read_with(cx, |app, _| app.memory_view.scroll.clone());
+    assert!(scroll.max_offset().y > px(0.));
+    cx.executor().advance_clock(Duration::from_secs(5));
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let viewport = scroll.bounds();
+    let track = cx.debug_bounds("memory-scrollbar-track").unwrap();
+    assert!(viewport.right() <= track.left());
+    let position = gpui_kit::point(track.center().x, track.bottom() - px(10.));
+    cx.simulate_event(gpui_kit::MouseMoveEvent {
+        position,
+        pressed_button: None,
+        modifiers: Modifiers::none(),
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    cx.simulate_mouse_down(position, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(position, MouseButton::Left, Modifiers::none());
+    assert!(scroll.offset().y < px(0.));
+}
+
+#[gpui_kit::test]
 fn memory_table_virtualizes_and_scrolls_to_the_last_row(cx: &mut gpui_kit::TestAppContext) {
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -1814,6 +1953,48 @@ fn memory_hover_tracks_the_word_under_the_pointer(cx: &mut gpui_kit::TestAppCont
 }
 
 #[gpui_kit::test]
+fn memory_alt_view_keeps_hover_and_selection(cx: &mut gpui_kit::TestAppContext) {
+    use gpui_kit::{Modifiers, MouseButton, point};
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        install_theme(cx);
+    });
+    let (app, cx) = cx.add_window_view(WaveApp::new);
+    let selected = code_address(0, 0);
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.workspace.show(ui::DockView::Memory, window, cx);
+            app.memory_view.selected = vec![selected];
+            cx.notify();
+        });
+        window.activate_window();
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+    let bounds = app.read_with(cx, |app, _| app.memory_view.scroll.bounds());
+    cx.simulate_mouse_move(
+        bounds.origin + point(px(60.), px(36.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    cx.simulate_modifiers_change(Modifiers::alt());
+    cx.executor().advance_clock(Duration::from_millis(50));
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    app.read_with(cx, |app, _| {
+        assert!(app.alt_view);
+        assert_eq!(app.memory_view.hovered, Some(0));
+        assert_eq!(app.memory_view.selected, vec![selected]);
+    });
+    assert!(cx.debug_bounds("memory-tooltip-0000").is_some());
+    cx.simulate_modifiers_change(Modifiers::none());
+    cx.executor().advance_clock(Duration::from_millis(50));
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    app.read_with(cx, |app, _| assert!(!app.alt_view));
+}
+
+#[gpui_kit::test]
 fn memory_bank_controls_do_not_change_the_vm_bank(cx: &mut gpui_kit::TestAppContext) {
     use gpui_kit::{Modifiers, MouseButton};
     cx.update(|cx| {
@@ -1835,14 +2016,24 @@ fn memory_bank_controls_do_not_change_the_vm_bank(cx: &mut gpui_kit::TestAppCont
     app.read_with(cx, |app, _| {
         assert_eq!(app.core.vm.find_user(USER_ID).unwrap().proc.bank1_select, 0);
         assert_eq!(app.memory_view.bank_override, None);
-        assert_eq!(app.memory_view.bank(0), 0);
+        assert_eq!(app.memory_view.bank(0), MEM_BLOCK_START as u16);
+        assert_eq!(
+            app.memory_snapshot.as_ref().unwrap().value(0x100),
+            Some(program.banks.get(&(MEM_BLOCK_START as u16)).unwrap()[0])
+        );
     });
+    let track = cx.debug_bounds("memory-scrollbar-track").unwrap();
+    let follow = cx.debug_bounds("memory-bank-follow").unwrap();
+    assert!(follow.right() <= track.left());
     let next = cx.debug_bounds("memory-bank-next").unwrap().center();
     cx.simulate_mouse_down(next, MouseButton::Left, Modifiers::none());
     cx.simulate_mouse_up(next, MouseButton::Left, Modifiers::none());
     cx.update(|window, cx| window.draw(cx).clear(cx));
     app.read_with(cx, |app, _| {
-        assert_eq!(app.memory_view.bank_override, Some(MEM_BLOCK_START as u16));
+        assert_eq!(
+            app.memory_view.bank_override,
+            Some(MEM_BLOCK_START as u16 + 1)
+        );
         assert_eq!(app.core.vm.find_user(USER_ID).unwrap().proc.bank1_select, 0);
     });
     let follow = cx.debug_bounds("memory-bank-follow").unwrap().center();
@@ -1850,7 +2041,7 @@ fn memory_bank_controls_do_not_change_the_vm_bank(cx: &mut gpui_kit::TestAppCont
     cx.simulate_mouse_up(follow, MouseButton::Left, Modifiers::none());
     app.read_with(cx, |app, _| {
         assert_eq!(app.memory_view.bank_override, None);
-        assert_eq!(app.memory_view.bank(0), 0);
+        assert_eq!(app.memory_view.bank(0), MEM_BLOCK_START as u16);
         assert_eq!(app.memory_view.bank(0x12), 0x12);
     });
 }
@@ -2010,6 +2201,58 @@ fn dock_views_can_be_closed_reopened_and_reset(cx: &mut gpui_kit::TestAppContext
         });
         window.draw(cx).clear(cx);
     });
+}
+
+#[gpui_kit::test]
+fn memory_panel_maximum_applies_to_a_split_and_survives_resize(cx: &mut gpui_kit::TestAppContext) {
+    use gpui_kit::{Modifiers, MouseButton, point};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        install_theme(cx);
+    });
+    let (app, cx) = cx.add_window_view(WaveApp::new);
+    cx.simulate_resize(gpui_kit::size(px(1400.), px(900.)));
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| app.workspace.split_source_views(window, cx));
+        window.draw(cx).clear(cx);
+    });
+    for _ in 0..4 {
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+    let memory_width = |cx: &mut gpui_kit::VisualTestContext| {
+        let viewport = cx.debug_bounds("memory-scroll-viewport").unwrap();
+        let track = cx.debug_bounds("memory-scrollbar-track").unwrap();
+        track.right() - viewport.left()
+    };
+    assert_eq!(memory_width(cx), px(236.));
+
+    let viewport = cx.debug_bounds("memory-scroll-viewport").unwrap();
+    let start = point(viewport.left() - px(2.), viewport.top() + px(30.));
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(
+        point(start.x - px(10.), start.y),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    cx.simulate_mouse_move(
+        point(start.x - px(200.), start.y),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    cx.simulate_mouse_up(
+        point(start.x - px(200.), start.y),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(memory_width(cx), px(236.));
+
+    cx.simulate_resize(gpui_kit::size(px(1600.), px(900.)));
+    for _ in 0..4 {
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+    assert_eq!(memory_width(cx), px(236.));
 }
 
 #[gpui_kit::test]

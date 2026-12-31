@@ -8119,16 +8119,6 @@ dependencies = [
 [[package]]
 name = "waveasm"
 version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e0abd3d12cebcec9e7fa9a950285858e2686edb3db903116f2efc68a9f5177"
-dependencies = [
- "log",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "waveasm"
-version = "0.4.2"
 source = "git+https://github.com/zeb-hicks/wave2_assembler#d874e3174d549c6d17316b292c78e4cc6236fde3"
 dependencies = [
  "clap",
@@ -8137,6 +8127,16 @@ dependencies = [
  "eyre",
  "log",
  "simple_logger",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "waveasm"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e4362383d11c5853d725b4915f2b7f4f42e3524c75b11fe6770e88041b33eae7"
+dependencies = [
+ "log",
  "thiserror 2.0.21",
 ]
 
@@ -8150,18 +8150,20 @@ dependencies = [
  "gpui-kit-assets",
  "meivm2",
  "serde_json",
- "waveasm 0.4.2 (git+https://github.com/zeb-hicks/wave2_assembler)",
+ "waveasm 0.4.2",
  "waverc",
 ]
 
 [[package]]
 name = "waverc"
 version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "90e2681130de6184382a45abbec8cd20778ca0220d723b75a759d28e7acc789d"
 dependencies = [
  "ariadne",
  "chumsky",
  "clap",
- "waveasm 0.4.2 (registry+https://github.com/rust-lang/crates.io-index)",
+ "waveasm 0.5.0",
 ]
 
 [[package]]

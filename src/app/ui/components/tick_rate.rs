@@ -11,7 +11,7 @@ pub fn tick_rate_control(
     cx: &mut Context<WaveApp>,
     palette: &Palette,
 ) -> impl IntoElement {
-    let palette = *palette;
+    let palette = palette.clone();
     let theme = Theme::global(cx);
     let tick_rate_focused = input_state.read(cx).focus_handle(cx).is_focused(window);
     let tick_rate_border = if tick_rate_focused {

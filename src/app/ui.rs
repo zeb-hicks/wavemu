@@ -31,6 +31,11 @@ fn app_layout(
         .flex_col()
         .w_full()
         .h_full()
+        .on_modifiers_changed(cx.listener(
+            |this, event: &gpui_kit::ModifiersChangedEvent, _, cx| {
+                this.set_alt_view(WaveApp::alt_view_modifiers(event.modifiers), cx);
+            },
+        ))
         .bg(palette.background)
         .text_color(palette.foreground)
         .child(toolbar(app, window, cx, palette))

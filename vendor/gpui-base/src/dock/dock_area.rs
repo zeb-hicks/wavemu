@@ -109,6 +109,7 @@ pub struct DockArea {
     splits: HashMap<NodeId, CachedSplit>,
     panels: HashMap<PanelId, Arc<dyn PanelView>>,
     panel_minimums: HashMap<&'static str, Size<Pixels>>,
+    panel_maximums: HashMap<&'static str, Size<Pixels>>,
 
     locked: bool,
     zoomed: Option<Zoomed>,
@@ -143,6 +144,7 @@ impl DockArea {
             splits: HashMap::new(),
             panels: HashMap::new(),
             panel_minimums: HashMap::new(),
+            panel_maximums: HashMap::new(),
             locked: false,
             zoomed: None,
             focus_handle: cx.focus_handle(),
@@ -218,6 +220,33 @@ impl DockArea {
                 && minimum.height >= px(0.)
         );
         self.panel_minimums.insert(panel_name, minimum);
+        cx.notify();
+    }
+
+    /// Set the maximum outer size of a panel, including its tab bar.
+    ///
+    /// A tab group or a split with a shared dimension uses the largest
+    /// maximum of its visible panels. Maximums are relaxed when needed to
+    /// fill the available space or satisfy a minimum. Infinity means unbounded.
+    pub fn set_panel_maximum(
+        &mut self,
+        panel_name: &'static str,
+        maximum: Size<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        assert!(
+            !f32::from(maximum.width).is_nan()
+                && !f32::from(maximum.height).is_nan()
+                && maximum.width >= px(0.)
+                && maximum.height >= px(0.)
+        );
+        self.panel_maximums.insert(
+            panel_name,
+            size(
+                maximum.width.min(Pixels::MAX),
+                maximum.height.min(Pixels::MAX),
+            ),
+        );
         cx.notify();
     }
 
@@ -1369,6 +1398,62 @@ impl DockArea {
             .unwrap_or(size(px(0.), px(0.)))
     }
 
+    fn node_maximum(&self, node: &PaneNode, cx: &App) -> Option<Size<Pixels>> {
+        match node.kind() {
+            PaneRef::Tabs { panels, .. } => {
+                let mut result: Option<Size<Pixels>> = None;
+                for id in panels {
+                    let Some(panel) = self.panels.get(id).filter(|panel| panel.visible(cx)) else {
+                        continue;
+                    };
+                    let maximum = self
+                        .panel_maximums
+                        .get(panel.panel_name(cx))
+                        .copied()
+                        .unwrap_or(size(Pixels::MAX, Pixels::MAX));
+                    result = Some(match result {
+                        Some(current) => size(
+                            current.width.max(maximum.width),
+                            current.height.max(maximum.height),
+                        ),
+                        None => maximum,
+                    });
+                }
+                result
+            }
+            PaneRef::Split { axis, children, .. } => {
+                let mut result: Option<Size<Pixels>> = None;
+                for child in children {
+                    let Some(child) = self.node_maximum(child, cx) else {
+                        continue;
+                    };
+                    result = Some(match result {
+                        None => child,
+                        Some(current) if axis == Axis::Horizontal => size(
+                            add_maximum(current.width, child.width),
+                            current.height.max(child.height),
+                        ),
+                        Some(current) => size(
+                            current.width.max(child.width),
+                            add_maximum(current.height, child.height),
+                        ),
+                    });
+                }
+                result
+            }
+        }
+    }
+
+    fn region_maximum(&self, placement: DockPlacement, cx: &App) -> Size<Pixels> {
+        self.layout(placement)
+            .and_then(|tree| self.node_maximum(tree.root(), cx))
+            .unwrap_or(size(px(0.), px(0.)))
+    }
+
+    fn has_size_constraints(&self) -> bool {
+        !self.panel_minimums.is_empty() || !self.panel_maximums.is_empty()
+    }
+
     fn dock_extents(&self, cx: &App) -> ([Pixels; 3], [Pixels; 2]) {
         let extent = |placement| {
             self.docks.get(&placement).map_or(px(0.), |pane| {
@@ -1410,9 +1495,31 @@ impl DockArea {
             center.height,
             minimum(DockPlacement::Bottom, Axis::Vertical),
         ];
+        let maximum = |placement, axis: Axis| {
+            self.docks.get(&placement).map_or(px(0.), |pane| {
+                if pane.dock.live_size().is_some() || pane.dock.is_open() {
+                    self.region_maximum(placement, cx).along(axis)
+                } else {
+                    self.renderer.closed_dock_extent(placement)
+                }
+            })
+        };
+        let center_max = self.region_maximum(DockPlacement::Center, cx);
+        let bottom_max_width = self
+            .docks
+            .get(&DockPlacement::Bottom)
+            .filter(|pane| pane.dock.is_open())
+            .map_or(px(0.), |_| {
+                self.region_maximum(DockPlacement::Bottom, cx).width
+            });
         let horizontal = fit_dock_extents(
             self.bounds.size.width,
             horizontal_min,
+            [
+                maximum(DockPlacement::Left, Axis::Horizontal),
+                center_max.width.max(bottom_max_width),
+                maximum(DockPlacement::Right, Axis::Horizontal),
+            ],
             [
                 extent(DockPlacement::Left),
                 px(0.),
@@ -1423,6 +1530,10 @@ impl DockArea {
         let vertical = fit_dock_extents(
             self.bounds.size.height,
             vertical_min,
+            [
+                center_max.height,
+                maximum(DockPlacement::Bottom, Axis::Vertical),
+            ],
             [px(0.), extent(DockPlacement::Bottom)],
             0,
         );
@@ -1443,8 +1554,8 @@ impl DockArea {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.panel_minimums.is_empty() {
-            self.resize_dock_with_minimums(placement, pointer, window, cx);
+        if self.has_size_constraints() {
+            self.resize_dock_with_constraints(placement, pointer, window, cx);
             return;
         }
         let opposite = match placement {
@@ -1480,7 +1591,7 @@ impl DockArea {
         cx.notify();
     }
 
-    fn resize_dock_with_minimums(
+    fn resize_dock_with_constraints(
         &mut self,
         placement: DockPlacement,
         pointer: Point<Pixels>,
@@ -1527,7 +1638,31 @@ impl DockArea {
         };
         let center_floor = center_min.min(center_required);
         let own_floor = own_min.min(current);
-        let max = (available - other - center_floor).max(own_floor);
+        let own_max =
+            self.region_maximum(placement, cx)
+                .along(if placement == DockPlacement::Bottom {
+                    Axis::Vertical
+                } else {
+                    Axis::Horizontal
+                });
+        let center_max = if placement == DockPlacement::Bottom {
+            self.region_maximum(DockPlacement::Center, cx).height
+        } else {
+            self.region_maximum(DockPlacement::Center, cx).width.max(
+                self.docks
+                    .get(&DockPlacement::Bottom)
+                    .filter(|pane| pane.dock.is_open())
+                    .map_or(px(0.), |_| {
+                        self.region_maximum(DockPlacement::Bottom, cx).width
+                    }),
+            )
+        };
+        let max = (available - other - center_floor)
+            .max(own_floor)
+            .min(own_max.max(own_floor));
+        let floor = own_floor
+            .max((available - other - center_max).max(px(0.)))
+            .min(max);
         let sizing = DockSizing::new(placement.physical(crate::LayoutDirection::global(cx)))
             .with_area_bounds(self.bounds);
         let requested = sizing.size_from_pointer(pointer).min(max);
@@ -1543,7 +1678,7 @@ impl DockArea {
         } else {
             pane.dock.set_open(true);
             pane.dock.set_live_size(None);
-            pane.dock.set_size(requested.max(own_floor));
+            pane.dock.set_size(requested.max(floor));
         }
         if pane.dock.is_open() != was_open {
             self.reconcile(window, cx);
@@ -1560,7 +1695,7 @@ impl DockArea {
         cx: &mut Context<Self>,
     ) {
         let strip = self.renderer.closed_dock_extent(placement);
-        let minimum = if self.panel_minimums.is_empty() {
+        let minimum = if !self.has_size_constraints() {
             PANEL_MIN_SIZE
         } else {
             self.region_minimum(placement, cx)
@@ -1608,13 +1743,27 @@ impl DockArea {
                     .iter()
                     .map(|child| self.is_node_visible(child, cx))
                     .collect();
-                // The slot that absorbs the leftover has to be one that is
-                // actually drawn. A hidden slot renders nothing and grows
-                // nothing, so making it the flexible one leaves every drawn
-                // slot rigid and the split ends short of its container — the
-                // empty strip this picks the *last shown* slot to avoid.
-                let grows = shown.iter().rposition(|shown| *shown);
-                let minimums = if self.panel_minimums.is_empty() {
+                // Prefer a visible slot with the most room to absorb growth.
+                let maximums: Vec<_> = children
+                    .iter()
+                    .map(|child| {
+                        self.node_maximum(child, cx)
+                            .map_or(px(0.), |maximum| maximum.along(axis))
+                    })
+                    .collect();
+                let has_unbounded = maximums
+                    .iter()
+                    .zip(&shown)
+                    .any(|(maximum, shown)| *shown && *maximum == Pixels::MAX);
+                let grows = shown
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, shown)| **shown)
+                    .max_by(|(a, _), (b, _)| {
+                        f32::from(maximums[*a]).total_cmp(&f32::from(maximums[*b]))
+                    })
+                    .map(|(ix, _)| ix);
+                let ranges = if !self.has_size_constraints() {
                     None
                 } else {
                     let requested: Vec<_> = children
@@ -1628,7 +1777,9 @@ impl DockArea {
                         .splits
                         .get(&node.id())
                         .map_or(px(0.), |split| split.entity.read(cx).container_size());
-                    Some(fit_minimums(available, &requested))
+                    let minimums = fit_minimums(available, &requested);
+                    let maximums = fit_maximums(available, &minimums, &maximums, grows);
+                    Some((minimums, maximums))
                 };
                 let panels: Vec<_> = children
                     .iter()
@@ -1637,8 +1788,8 @@ impl DockArea {
                     .map(|(ix, (child, size))| {
                         resizable_panel()
                             .visible(shown[ix])
-                            .when_some(minimums.as_ref(), |panel, minimums| {
-                                panel.size_range(minimums[ix]..Pixels::MAX)
+                            .when_some(ranges.as_ref(), |panel, (minimums, maximums)| {
+                                panel.size_range(minimums[ix]..maximums[ix])
                             })
                             .child(self.render_node(child, window, cx))
                             // Disable growth so a sized slot keeps its share.
@@ -1655,13 +1806,18 @@ impl DockArea {
                             // minimums enabled it may still shrink if a
                             // restored size no longer fits the container.
                             .when_some(*size, |panel, size| {
-                                panel.size(size).when(Some(ix) != grows, |panel| {
-                                    if minimums.is_some() {
-                                        panel.flex_grow_0().flex_shrink_1()
-                                    } else {
-                                        panel.flex_none()
-                                    }
-                                })
+                                panel.size(size).when(
+                                    Some(ix) != grows || !has_unbounded,
+                                    |panel| {
+                                        if ranges.is_some() && !has_unbounded {
+                                            panel.flex_grow_1().flex_shrink_1()
+                                        } else if ranges.is_some() {
+                                            panel.flex_grow_0().flex_shrink_1()
+                                        } else {
+                                            panel.flex_none()
+                                        }
+                                    },
+                                )
                             })
                     })
                     .collect();
@@ -1724,7 +1880,7 @@ impl DockArea {
     ) -> Option<AnyElement> {
         let pane = self.docks.get(&placement)?;
         let mut dock = self.dock_context(placement, &pane.dock);
-        if !self.panel_minimums.is_empty() {
+        if self.has_size_constraints() {
             let (horizontal, vertical) = self.dock_extents(cx);
             dock.size = match placement {
                 DockPlacement::Left => horizontal[0],
@@ -1739,7 +1895,7 @@ impl DockArea {
         // clickable. Nothing is drawn
         // for a dock with no extent, and the renderer is not asked for chrome
         // nobody can see.
-        let size = if !self.panel_minimums.is_empty() || dock.is_open() {
+        let size = if self.has_size_constraints() || dock.is_open() {
             dock.size()
         } else {
             self.renderer.closed_dock_extent(placement)
@@ -1819,7 +1975,7 @@ impl Render for DockArea {
             .flex_row_dir(cx)
             .on_prepaint(move |bounds, window, cx| {
                 let changed = area.read(cx).bounds != bounds;
-                let constrained = !area.read(cx).panel_minimums.is_empty();
+                let constrained = area.read(cx).has_size_constraints();
                 if changed {
                     area.update(cx, |area, _| area.bounds = bounds);
                     if constrained {
@@ -1872,28 +2028,64 @@ fn fit_minimums(available: Pixels, requested: &[Pixels]) -> Vec<Pixels> {
     requested.iter().map(|value| *value * factor).collect()
 }
 
+fn add_maximum(a: Pixels, b: Pixels) -> Pixels {
+    px((f64::from(f32::from(a)) + f64::from(f32::from(b))).min(f64::from(f32::MAX)) as f32)
+}
+
+fn fit_maximums(
+    available: Pixels,
+    minimums: &[Pixels],
+    requested: &[Pixels],
+    grows: Option<usize>,
+) -> Vec<Pixels> {
+    let mut maximums: Vec<_> = requested
+        .iter()
+        .zip(minimums)
+        .map(|(maximum, minimum)| (*maximum).max(*minimum))
+        .collect();
+    let total: f64 = maximums
+        .iter()
+        .map(|value| f64::from(f32::from(*value)))
+        .sum();
+    if let Some(ix) = grows
+        && available > px(0.)
+        && total < f64::from(f32::from(available))
+    {
+        maximums[ix] += px((f64::from(f32::from(available)) - total) as f32);
+    }
+    maximums
+}
+
 fn fit_dock_extents<const N: usize>(
     available: Pixels,
     minimums: [Pixels; N],
+    maximums: [Pixels; N],
     preferred: [Pixels; N],
     center: usize,
 ) -> [Pixels; N] {
     if available <= px(0.) {
-        return std::array::from_fn(|ix| minimums[ix].max(preferred[ix]));
+        return std::array::from_fn(|ix| minimums[ix].max(preferred[ix].min(maximums[ix])));
     }
     let minimums = fit_minimums(available, &minimums);
+    let maximums: [Pixels; N] = std::array::from_fn(|ix| maximums[ix].max(minimums[ix]));
     let spare = (available - minimums.iter().copied().sum::<Pixels>()).max(px(0.));
     let desired: [Pixels; N] = std::array::from_fn(|ix| {
         if ix == center {
             px(0.)
         } else {
-            (preferred[ix] - minimums[ix]).max(px(0.))
+            (preferred[ix].min(maximums[ix]) - minimums[ix]).max(px(0.))
         }
     });
     let total: Pixels = desired.iter().copied().sum();
     let factor = if total > spare { spare / total } else { 1. };
     let mut result: [Pixels; N] = std::array::from_fn(|ix| minimums[ix] + desired[ix] * factor);
-    result[center] += (available - result.iter().copied().sum::<Pixels>()).max(px(0.));
+    let mut remaining = (available - result.iter().copied().sum::<Pixels>()).max(px(0.));
+    for ix in std::iter::once(center).chain((0..N).filter(|ix| *ix != center)) {
+        let amount = remaining.min((maximums[ix] - result[ix]).max(px(0.)));
+        result[ix] += amount;
+        remaining -= amount;
+    }
+    result[center] += remaining;
     result
 }
 
@@ -3229,6 +3421,186 @@ mod tests {
         for _ in 0..frames {
             cx.update(|window, cx| window.draw(cx).clear(cx));
         }
+    }
+
+    #[gpui::test]
+    fn panel_maximums_limit_splits_and_preserve_shared_tab_space(cx: &mut TestAppContext) {
+        let (area, cx) = setup(cx);
+        cx.simulate_resize(size(px(1000.), px(700.)));
+        cx.update(|window, cx| {
+            let flexible = MeasuredPanel::new("max-flexible", cx);
+            let capped = MeasuredPanel::new("max-capped", cx);
+            area.update(cx, |area, cx| {
+                area.set_panel_maximum("max-capped", size(px(236.), px(f32::INFINITY)), cx);
+                area.set_center(
+                    DockLayout::h_split()
+                        .child(DockLayout::tabs().panel(flexible), None)
+                        .child(DockLayout::tabs().panel(capped), None),
+                    window,
+                    cx,
+                );
+            });
+        });
+        draw_frames(cx, 5);
+        let root = cx.read(|cx| area.read(cx).center.root().id());
+        assert_eq!(cx.debug_bounds("max-capped").unwrap().size.width, px(236.));
+        assert!(cx.debug_bounds("max-flexible").unwrap().size.width >= px(763.));
+        cx.update(|window, cx| {
+            let state = area.read(cx).splits[&root].entity.clone();
+            state.update(cx, |state, cx| state.resize_panel(1, px(600.), window, cx));
+        });
+        draw_frames(cx, 3);
+        assert_eq!(cx.debug_bounds("max-capped").unwrap().size.width, px(236.));
+        let boundary = cx.debug_bounds("max-capped").unwrap().left();
+        let start = gpui::point(boundary - px(2.), px(50.));
+        let end = gpui::point(boundary - px(200.), px(50.));
+        cx.simulate_mouse_down(start, gpui::MouseButton::Left, gpui::Modifiers::default());
+        cx.simulate_mouse_move(
+            gpui::point(boundary - px(10.), px(50.)),
+            Some(gpui::MouseButton::Left),
+            gpui::Modifiers::default(),
+        );
+        cx.simulate_mouse_move(
+            end,
+            Some(gpui::MouseButton::Left),
+            gpui::Modifiers::default(),
+        );
+        assert!(cx.read(|cx| area.read(cx).splits[&root].entity.read(cx).is_resizing()));
+        cx.simulate_mouse_up(end, gpui::MouseButton::Left, gpui::Modifiers::default());
+        draw_frames(cx, 3);
+        assert_eq!(cx.debug_bounds("max-capped").unwrap().size.width, px(236.));
+        cx.simulate_resize(size(px(1200.), px(700.)));
+        draw_frames(cx, 5);
+        assert_eq!(cx.debug_bounds("max-capped").unwrap().size.width, px(236.));
+        assert!(cx.debug_bounds("max-flexible").unwrap().size.width >= px(963.));
+
+        cx.update(|window, cx| {
+            let flexible = MeasuredPanel::new("max-flexible-grouped", cx);
+            let capped = MeasuredPanel::new("max-capped", cx);
+            area.update(cx, |area, cx| {
+                area.set_center(
+                    DockLayout::h_split()
+                        .child(DockLayout::tabs().panel(flexible).panel(capped), None)
+                        .child(
+                            DockLayout::tabs().panel(MeasuredPanel::new("max-other", cx)),
+                            None,
+                        ),
+                    window,
+                    cx,
+                );
+            });
+        });
+        draw_frames(cx, 5);
+        assert!(cx.debug_bounds("max-flexible-grouped").unwrap().size.width > px(236.));
+    }
+
+    #[gpui::test]
+    fn dock_maximum_clamps_initial_size_and_drag(cx: &mut TestAppContext) {
+        let (area, cx) = setup(cx);
+        cx.simulate_resize(size(px(1000.), px(700.)));
+        cx.update(|window, cx| {
+            let center = MeasuredPanel::new("max-center", cx);
+            let right = MeasuredPanel::new("max-right", cx);
+            area.update(cx, |area, cx| {
+                area.set_panel_maximum("max-right", size(px(240.), px(f32::INFINITY)), cx);
+                area.set_center(DockLayout::tabs().panel(center), window, cx);
+                area.set_dock(
+                    DockPlacement::Right,
+                    DockLayout::tabs().panel(right),
+                    window,
+                    cx,
+                );
+                area.set_dock_size(DockPlacement::Right, px(500.), window, cx);
+            });
+        });
+        draw_frames(cx, 5);
+        assert_eq!(cx.debug_bounds("max-right").unwrap().size.width, px(240.));
+        cx.update(|window, cx| {
+            area.update(cx, |area, cx| {
+                area.resize_dock(
+                    DockPlacement::Right,
+                    gpui::point(px(100.), px(0.)),
+                    window,
+                    cx,
+                );
+            });
+        });
+        draw_frames(cx, 3);
+        assert_eq!(cx.debug_bounds("max-right").unwrap().size.width, px(240.));
+        assert_eq!(
+            cx.read(|cx| area.read(cx).dock_size(DockPlacement::Right)),
+            Some(px(240.))
+        );
+    }
+
+    #[gpui::test]
+    fn capped_split_siblings_share_remaining_space(cx: &mut TestAppContext) {
+        let (area, cx) = setup(cx);
+        cx.simulate_resize(size(px(1000.), px(700.)));
+        cx.update(|window, cx| {
+            let first = MeasuredPanel::new("max-first", cx);
+            let second = MeasuredPanel::new("max-second", cx);
+            area.update(cx, |area, cx| {
+                area.set_panel_maximum("max-first", size(px(600.), px(f32::INFINITY)), cx);
+                area.set_panel_maximum("max-second", size(px(500.), px(f32::INFINITY)), cx);
+                area.set_center(
+                    DockLayout::h_split()
+                        .child(DockLayout::tabs().panel(first), Some(px(100.)))
+                        .child(DockLayout::tabs().panel(second), Some(px(100.))),
+                    window,
+                    cx,
+                );
+            });
+        });
+        draw_frames(cx, 5);
+        let first = cx.debug_bounds("max-first").unwrap().size.width;
+        let second = cx.debug_bounds("max-second").unwrap().size.width;
+        assert!(first <= px(600.) && second <= px(500.));
+        assert!(
+            first + second >= px(999.),
+            "first={first:?}, second={second:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn panel_maximum_limits_height_and_relaxes_when_space_cannot_fit(cx: &mut TestAppContext) {
+        let (area, cx) = setup(cx);
+        cx.simulate_resize(size(px(1000.), px(700.)));
+        cx.update(|window, cx| {
+            let flexible = MeasuredPanel::new("max-height-flexible", cx);
+            let capped = MeasuredPanel::new("max-height-capped", cx);
+            area.update(cx, |area, cx| {
+                area.set_panel_maximum("max-height-capped", size(px(f32::INFINITY), px(180.)), cx);
+                area.set_center(
+                    DockLayout::v_split()
+                        .child(DockLayout::tabs().panel(capped), None)
+                        .child(DockLayout::tabs().panel(flexible), None),
+                    window,
+                    cx,
+                );
+            });
+        });
+        draw_frames(cx, 5);
+        assert_eq!(
+            cx.debug_bounds("max-height-capped").unwrap().size.height,
+            px(180.)
+        );
+        assert!(cx.debug_bounds("max-height-flexible").unwrap().size.height >= px(519.));
+
+        cx.update(|_, cx| {
+            area.update(cx, |area, cx| {
+                area.set_panel_maximum(
+                    "max-height-flexible",
+                    size(px(f32::INFINITY), px(100.)),
+                    cx,
+                );
+            });
+        });
+        draw_frames(cx, 5);
+        let capped = cx.debug_bounds("max-height-capped").unwrap();
+        let flexible = cx.debug_bounds("max-height-flexible").unwrap();
+        assert!(capped.size.height + flexible.size.height >= px(699.));
+        assert_eq!(flexible.size.height, px(100.));
     }
 
     #[gpui::test]

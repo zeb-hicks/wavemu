@@ -24,12 +24,18 @@ pub(super) fn cpu_panel(app: &mut WaveApp, palette: &Palette) -> Div {
         .unwrap_or_else(|| "unavailable".to_owned());
 
     panel(palette)
-        .child(label(&format!("PC  0x{:04X}", snapshot.pc), false, palette))
-        .child(label(
-            &format!("NEXT  0x{:04X}  {instruction}", snapshot.word),
-            false,
-            palette,
-        ))
+        .child(
+            label(&format!("PC  0x{:04X}", snapshot.pc), false, palette)
+                .font_family(palette.mono_font.clone()),
+        )
+        .child(
+            label(
+                &format!("NEXT  0x{:04X}  {instruction}", snapshot.word),
+                false,
+                palette,
+            )
+            .font_family(palette.mono_font.clone()),
+        )
 }
 
 pub(super) fn register_panel(app: &mut WaveApp, palette: &Palette) -> Div {

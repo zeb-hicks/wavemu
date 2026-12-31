@@ -17,7 +17,7 @@ pub(super) const SECTIONS: [(&str, u16, u16); 7] = [
     ("Private RAM", 0x0040, 0x0100),
     ("Banked RAM", 0x0100, 0x0300),
     ("Control and modules", 0x0300, 0x0400),
-    ("Remote aperture (unimplemented)", 0x0400, 0x0800),
+    ("Remote aperture", 0x0400, 0x0800),
     ("Volatile private RAM", MEM_PRIV_V_START, MEM_PRIV_V_END),
     ("Shared RAM", 0x1000, 0x3000),
 ];
@@ -150,7 +150,13 @@ impl Default for MemoryView {
 
 impl MemoryView {
     pub(super) fn bank(&self, active: u16) -> u16 {
-        self.bank_override.unwrap_or(active)
+        self.bank_override.unwrap_or_else(|| {
+            if (MEM_BLOCK_START..MEM_BLOCK_END).contains(&usize::from(active)) {
+                active
+            } else {
+                MEM_BLOCK_START as u16
+            }
+        })
     }
 
     pub(super) fn rows(&self) -> Rc<Vec<Row>> {
@@ -512,11 +518,24 @@ mod tests {
     }
 
     #[test]
-    fn default_view_follows_the_active_bank() {
-        let view = MemoryView::default();
+    fn default_view_follows_valid_banks_and_falls_back_to_bank_zero() {
+        let mut view = MemoryView::default();
         assert_eq!(view.bank_override, None);
-        assert_eq!(view.bank(0), 0);
+        assert_eq!(view.bank(0), MEM_BLOCK_START as u16);
+        assert_eq!(
+            view.bank((MEM_BLOCK_START - 1) as u16),
+            MEM_BLOCK_START as u16
+        );
         assert_eq!(view.bank(0x12), 0x12);
+        assert_eq!(
+            view.bank((MEM_BLOCK_END - 1) as u16),
+            (MEM_BLOCK_END - 1) as u16
+        );
+        assert_eq!(view.bank(MEM_BLOCK_END as u16), MEM_BLOCK_START as u16);
+        assert_eq!(view.bank(u16::MAX), MEM_BLOCK_START as u16);
+        view.bank_override = Some(0x11);
+        assert_eq!(view.bank(0), 0x11);
+        assert_eq!(view.bank(0x12), 0x11);
     }
 
     #[test]
